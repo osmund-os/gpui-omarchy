@@ -1377,18 +1377,17 @@ impl WindowsWindowInner {
             if force_render {
                 self.state.force_render_pending.set(true);
             }
-            // Validate the region so a nested message pump doesn't keep
-            // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            if !self.state.frame_requested.swap(true, Ordering::AcqRel) {
+                self.state.vsync_wake.wake();
+            }
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
-        self.state.direct_manipulation.update();
+        if self.state.dm_active.load(Ordering::Acquire) {
+            self.state.direct_manipulation.update();
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {

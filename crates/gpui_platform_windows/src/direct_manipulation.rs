@@ -1,5 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::Result;
 use gpui::*;
@@ -26,10 +30,17 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    active: Arc<AtomicBool>,
+    vsync_wake: Arc<VSyncWake>,
 }
 
 impl DirectManipulationHandler {
-    pub fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub fn new(
+        window: HWND,
+        scale_factor: f32,
+        active: Arc<AtomicBool>,
+        vsync_wake: Arc<VSyncWake>,
+    ) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -71,6 +82,8 @@ impl DirectManipulationHandler {
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Arc::clone(&active),
+                    Arc::clone(&vsync_wake),
                 )
                 .into();
 
@@ -86,6 +99,8 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                active,
+                vsync_wake,
             })
         }
     }
@@ -100,6 +115,8 @@ impl DirectManipulationHandler {
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
+                self.active.store(true, Ordering::Release);
+                self.vsync_wake.wake();
                 self.viewport.SetContact(pointer_id).log_err();
             }
         }
@@ -143,6 +160,8 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    active: Arc<AtomicBool>,
+    vsync_wake: Arc<VSyncWake>,
 }
 
 impl DirectManipulationEventHandler {
@@ -150,6 +169,8 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        active: Arc<AtomicBool>,
+        vsync_wake: Arc<VSyncWake>,
     ) -> Self {
         Self {
             window,
@@ -160,6 +181,8 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            active,
+            vsync_wake,
         }
     }
 
@@ -213,6 +236,13 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
     ) -> windows_core::Result<()> {
         if current == previous {
             return Ok(());
+        }
+
+        if current == DIRECTMANIPULATION_RUNNING || current == DIRECTMANIPULATION_INERTIA {
+            self.active.store(true, Ordering::Release);
+            self.vsync_wake.wake();
+        } else {
+            self.active.store(false, Ordering::Release);
         }
 
         // A new gesture interrupted inertia, so end the old sequence.

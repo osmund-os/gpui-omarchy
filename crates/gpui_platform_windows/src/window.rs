@@ -58,6 +58,9 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    pub frame_requested: Arc<AtomicBool>,
+    pub dm_active: Arc<AtomicBool>,
+    pub vsync_wake: Arc<VSyncWake>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -125,6 +128,7 @@ impl WindowsWindowState {
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
         draw_coordinator: Rc<DrawCoordinator>,
+        vsync_wake: Arc<VSyncWake>,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -159,8 +163,14 @@ impl WindowsWindowState {
         let fullscreen = None;
         let initial_placement = None;
 
-        let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
-            .context("initializing Direct Manipulation")?;
+        let dm_active = Arc::new(AtomicBool::new(false));
+        let direct_manipulation = DirectManipulationHandler::new(
+            hwnd,
+            scale_factor,
+            dm_active.clone(),
+            vsync_wake.clone(),
+        )
+        .context("initializing Direct Manipulation")?;
 
         Ok(Self {
             origin: Cell::new(origin),
@@ -174,6 +184,9 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_requested: Arc::new(AtomicBool::new(true)),
+            dm_active,
+            vsync_wake,
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -286,6 +299,7 @@ impl WindowsWindowInner {
             context.min_size,
             context.appearance,
             context.draw_coordinator.clone(),
+            context.vsync_wake.clone(),
         )?;
 
         Ok(Rc::new(Self {
@@ -440,6 +454,7 @@ struct WindowCreateContext {
     windows_build_number: u32,
     graphics: GraphicsSession,
     draw_coordinator: Rc<DrawCoordinator>,
+    vsync_wake: Arc<VSyncWake>,
     parent_hwnd: Option<HWND>,
 }
 
@@ -468,6 +483,7 @@ impl WindowsWindow {
             windows_build_number,
             graphics,
             draw_coordinator,
+            vsync_wake,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -553,6 +569,7 @@ impl WindowsWindow {
             windows_build_number,
             graphics,
             draw_coordinator,
+            vsync_wake,
             parent_hwnd,
         };
         let creation_result = unsafe {
@@ -987,6 +1004,16 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.state.is_fullscreen()
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let requested = self.state.frame_requested.clone();
+        let wake = self.state.vsync_wake.clone();
+        Some(Rc::new(move || {
+            if !requested.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                wake.wake();
+            }
+        }))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
