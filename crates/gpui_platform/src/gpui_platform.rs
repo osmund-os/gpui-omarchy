@@ -92,6 +92,21 @@ pub fn match_fontconfig_family(query: &str) -> Option<String> {
     gpui_platform_linux::match_fontconfig_family(query)
 }
 
+#[cfg(target_os = "windows")]
+pub fn take_startup_environment() {}
+
+#[cfg(target_os = "windows")]
+pub fn prewarm_gpu() {}
+
+#[cfg(target_os = "windows")]
+pub fn match_fontconfig_family(query: &str) -> Option<String> {
+    match query.trim().to_ascii_lowercase().as_str() {
+        "monospace" | "mono" => Some("JetBrains Mono".to_string()),
+        "sans-serif" | "sans" | "system-ui" => Some("Inter".to_string()),
+        _ => None,
+    }
+}
+
 /// Returns the default [`Platform`] for the current OS.
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {

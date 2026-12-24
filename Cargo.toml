@@ -6,6 +6,8 @@ members = [
     "crates/gpui_macros",
     "crates/gpui_platform",
     "crates/gpui_platform_linux",
+    "crates/gpui_platform_windows",
+    "crates/gpui_renderer_d3d11",
     "crates/gpui_renderer_wgpu",
     "crates/gpui_scheduler",
     "crates/gpui_shared_string",
@@ -28,6 +30,8 @@ gpui = { path = "crates/gpui", default-features = false , package = "gpui", vers
 gpui_macros = { path = "crates/gpui_macros" , package = "gpui-macros", version = "=0.3.0" }
 gpui_platform = { path = "crates/gpui_platform", default-features = false , package = "gpui_platform", version = "=0.3.0" }
 gpui_platform_linux = { path = "crates/gpui_platform_linux", default-features = false , package = "gpui_platform_linux", version = "=0.3.0" }
+gpui_platform_windows = { path = "crates/gpui_platform_windows", default-features = false , package = "gpui_platform_windows", version = "=0.3.0" }
+gpui_renderer_d3d11 = { path = "crates/gpui_renderer_d3d11", package = "gpui_renderer_d3d11", version = "=0.3.0" }
 gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu" , package = "gpui_renderer_wgpu", version = "=0.3.0" }
 gpui_scheduler = { path = "crates/gpui_scheduler" , package = "gpui_scheduler", version = "=0.3.0" }
 gpui_shared_string = { path = "crates/gpui_shared_string" , package = "gpui_shared_string", version = "=0.3.0" }
