@@ -323,3 +323,10 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   from the time of older runs reads as held.
   Two more exceptions: on rootless Xwayland a hold across a workspace switch can give one more
   fresh press, and under twm a key released outside during a mouse drag reads as held once.
+- Wayland multi-seat binding. The first supported `wl_seat` (version 5 or newer) stays
+  active while other seats appear. When the active global disappears, GPUI releases its
+  input and selection devices, clears cached modifiers and both selections (including
+  pending offers), and ends any incoming drag. It ignores late events from the removed
+  devices and binds the first supported seat still advertised. If none survives, the
+  next supported announcement can bind. Covered by `seat_binding_tests` in
+  `crates/gpui_platform_linux/src/linux/wayland/seat_binding_tests.rs`.

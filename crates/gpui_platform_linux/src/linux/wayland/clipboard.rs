@@ -275,6 +275,10 @@ impl<T: ReceiveData> Selection<T> {
         self.contents = None;
         self.offer = offer;
     }
+    pub fn invalidate(&mut self) {
+        self.latest_source = None;
+        self.set_offer(None);
+    }
     pub fn cancel_source(&mut self, source: &SourceData) -> bool {
         source.cancel.store(true, Ordering::Release);
         if self.latest_source.as_ref().map(|(id, _)| *id) != Some(source.generation) {
