@@ -330,3 +330,48 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   devices and binds the first supported seat still advertised. If none survives, the
   next supported announcement can bind. Covered by `seat_binding_tests` in
   `crates/gpui_platform_linux/src/linux/wayland/seat_binding_tests.rs`.
+
+## Wave 1A frame timing and wgpu visuals
+
+- Animation elements, spring elements, and scene sprites sample the target
+  presentation time through `Window::frame_time()`. The fallback clock is set
+  for both draws and present-only ticks. Elapsed time saturates on backward
+  timestamps, and springs retain their last integrated timestamp. A stepped
+  animation wakes when the executor clock reaches the step's own time on the
+  frame clock, however far ahead the current frame's target is, so each step
+  draws once. Frame-cap wakes count from executor time. Zero-duration one-shots
+  finish immediately, and zero-duration loops keep their start pose without
+  waking.
+- Wayland reports a target presentation time only while it requests a frame.
+  Between frames it keeps the last target to keep later ones monotonic, but
+  `Window::frame_time()` falls back to the draw's own clock. An input event that
+  draws after an idle period therefore starts new animations and springs at the
+  input, not at the last frame before the idle period.
+- [#353](https://github.com/zed-industries/gpui/pull/353) by ignito-pg and Lukas
+  Wirth mixes gradient stops in sRGB or Oklab and writes sRGB colors. Surfaces
+  that expose only sRGB formats use a non-sRGB view where supported.
+- [#370](https://github.com/zed-industries/gpui/pull/370) by Koimsurai and Lukas
+  Wirth and [#473](https://github.com/zed-industries/gpui/pull/473) by Punith
+  Reddy clamp polychrome, monochrome, and LCD sprite sampling to the centers
+  of each atlas tile's edge texels. This prevents neighboring tiles from
+  bleeding into scaled or transformed sprites.
+- [#447](https://github.com/zed-industries/gpui/pull/447) by W4HO passes quad,
+  shadow, underline, and polychrome sprite instance data in flat varyings.
+  Both WGSL instance transports use these varyings, including the native
+  storage-buffer shader compiled to SPIR-V by Naga.
+- [#812](https://github.com/zed-industries/gpui/pull/812) by Lukas Wirth
+  projects the box onto the CSS gradient direction, so a wide or tall box
+  does not skew the angle. Equal and reversed stops switch colors at the
+  first stop. The fork uses exact unit vectors at 0, 90, 180, and 270 degrees,
+  so a row or column of pixels that lies on such a stop is one color.
+- [#928](https://github.com/zed-industries/gpui/pull/928) by skidium
+  applies the CSS corner growth rule to positive and negative spread for drop
+  and inset shadows. Sharp corners stay sharp and radii are clamped at zero.
+- The wgpu shadow fragment shader adds a Bayer offset of up to 0.5/255 to
+  fractional final alpha before blending. Fully transparent and fully opaque
+  pixels retain their alpha. Black shadow RGB stays black.
+- The wgpu atlas tests share the renderer tests' persistent headless device.
+  On Vulkan Loader 1.4.309, parallel Vulkan device teardown could crash
+  another atlas test in `vkSetDebugUtilsObjectNameEXT` during device creation.
+  Each test still owns its atlas, and both Vulkan cache layers stay enabled.
+  Each atlas test also fails on wgpu validation errors its own thread raises.

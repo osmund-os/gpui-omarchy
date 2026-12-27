@@ -1568,6 +1568,17 @@ impl WindowGlyphCache {
     }
 }
 
+/// The CSS radius of a shadow corner whose edges lie `spread` outside the element.
+fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    // A radius smaller than the spread grows by less, so sharp corners stay sharp.
+    let growth = if radius < spread {
+        1. + (radius / spread - 1.).powi(3)
+    } else {
+        1.
+    };
+    (radius + spread * growth).max(Pixels::ZERO)
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -2532,7 +2543,7 @@ impl Window {
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            window.advance_scene_animations(cx);
+                            window.tick_scene_animations(cx);
                             window.present(cx);
                         })
                         .with_context(|| {
@@ -3689,8 +3700,17 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
-    pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
-        let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
+    /// Starts a frame that presents the rendered scene again, with its animations at the new time.
+    pub(crate) fn tick_scene_animations(&mut self, cx: &App) {
+        self.frame_time = cx.background_executor().now();
+        self.advance_scene_animations(cx);
+    }
+
+    /// Moves the scene's animations to this frame's time. A drawn frame keeps the time it drew at.
+    fn advance_scene_animations(&mut self, cx: &App) {
+        let elapsed = self
+            .frame_time()
+            .saturating_duration_since(cx.synced_animation_epoch);
         self.rendered_frame.scene.advance_animations(elapsed);
     }
 
@@ -4765,7 +4785,7 @@ impl Window {
         self.capslock
     }
 
-    /// Returns the target presentation time for this frame, or the application clock at draw start.
+    /// Returns the target presentation time for this frame, or the application clock at frame start.
     pub fn frame_time(&self) -> Instant {
         self.platform_window.frame_time().unwrap_or(self.frame_time)
     }
@@ -6112,7 +6132,9 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: corner_radii
+                    .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
+                    .scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
             });
@@ -6140,15 +6162,8 @@ impl Window {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
-            };
+            let hole_corner_radii =
+                corner_radii.map(|radius| spread_corner_radius(*radius, -shadow.spread_radius));
             self.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
@@ -14186,6 +14201,110 @@ mod tests {
             window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
             assert_eq!(window.next_frame.scene.len(), count + 1);
         });
+    }
+
+    #[gpui::test]
+    fn test_shadow_spread_keeps_the_shape_of_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(80.), px(80.)));
+            for (radius, outward, expected) in [
+                (12., 0., 12.),
+                (12., 8., 20.),
+                (12., -8., 4.),
+                (12., -16., 0.),
+                (4., 8., 11.),
+                (0., 8., 0.),
+                (0., -8., 0.),
+            ] {
+                let radii = Corners::all(px(radius));
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.next_frame.scene.clear();
+                window.paint_drop_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.clone().spread_radius(px(outward))],
+                );
+                window.paint_inset_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.spread_radius(px(-outward)).inset()],
+                );
+                let shadows = &window.next_frame.scene.shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        Corners::all(px(expected).scale(window.scale_factor())),
+                        "scale={}, radius={radius}, outward={outward}, inset={}",
+                        window.scale_factor(),
+                        shadow.inset.as_bool()
+                    );
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_scene_animation_samples_the_frame_clock_on_present(cx: &mut TestAppContext) {
+        use crate::{SpriteAnimation, TimedTransformation, Transformation, TransformationMatrix};
+
+        struct AnimatedSvg;
+        impl Render for AnimatedSvg {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |_, _, _| {},
+                    |bounds, _, window, cx| {
+                        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;
+                        let animation = SpriteAnimation::new(
+                            TimedTransformation::new(Duration::from_secs(1))
+                                .to(Transformation::default().with_alpha(0.)),
+                            bounds.center(),
+                            window.scale_factor(),
+                        );
+                        window
+                            .paint_animated_svg(
+                                bounds,
+                                "frame-clock-test.svg".into(),
+                                Some(svg),
+                                TransformationMatrix::unit(),
+                                Some(animation),
+                                crate::white(),
+                                cx,
+                            )
+                            .unwrap();
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let window = cx.add_window(|_, _| AnimatedSvg);
+        cx.run_until_parked();
+        let platform = cx.test_window(window.into());
+        let now = cx.executor().now();
+        let request = RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        };
+        let drawn_frame_id = window
+            .update(cx, |_, window, _| window.rendered_frame.frame_id)
+            .unwrap();
+        let sample = |cx: &mut TestAppContext| {
+            platform.simulate_frame_request(request);
+            window
+                .update(cx, |_, window, _| {
+                    assert_eq!(window.rendered_frame.frame_id, drawn_frame_id);
+                    window.rendered_frame.scene.monochrome_sprites[0].color.a
+                })
+                .unwrap()
+        };
+        platform.set_frame_time(Some(now + Duration::from_millis(250)));
+        assert_eq!(sample(cx), 0.75);
+        platform.set_frame_time(now.checked_sub(Duration::from_millis(50)));
+        assert_eq!(sample(cx), 1.0);
+        platform.set_frame_time(None);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        assert_eq!(sample(cx), 0.5);
     }
 
     #[gpui::test]

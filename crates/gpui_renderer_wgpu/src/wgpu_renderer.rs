@@ -728,6 +728,15 @@ impl WgpuRenderer {
                 )
             })?;
 
+        let supports_view_formats = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let view_format = surface_view_format(surface_format, supports_view_formats);
+        if view_format.has_srgb_suffix() {
+            warn!("Drawing sRGB colors into an sRGB surface without a non-sRGB view");
+        }
+
         let pick_alpha_mode =
             |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
                 preferences
@@ -764,17 +773,17 @@ impl WgpuRenderer {
             .filter(|mode| surface_caps.present_modes.contains(mode))
             .unwrap_or(wgpu::PresentMode::Fifo);
 
-        Ok((
-            Self::surface_configuration_for(
-                device,
-                config,
-                surface_format,
-                present_mode,
-                alpha_mode,
-            ),
-            transparent_alpha_mode,
-            opaque_alpha_mode,
-        ))
+        let mut surface_config = Self::surface_configuration_for(
+            device,
+            config,
+            surface_format,
+            present_mode,
+            alpha_mode,
+        );
+        if view_format != surface_format {
+            surface_config.view_formats.push(view_format);
+        }
+        Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
     }
 
     /// The configuration nearly every Vulkan surface accepts, without asking the driver what it supports.
@@ -869,7 +878,7 @@ impl WgpuRenderer {
                     &config,
                 )?,
             };
-        let surface_format = surface_config.format;
+        let surface_format = configured_view_format(&surface_config);
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
@@ -903,6 +912,26 @@ impl WgpuRenderer {
             gpu_completions: Arc::default(),
         })
     }
+}
+
+// GPUI shaders write sRGB colors, so use a non-sRGB view even for sRGB-only surfaces.
+fn surface_view_format(
+    format: wgpu::TextureFormat,
+    supports_view_formats: bool,
+) -> wgpu::TextureFormat {
+    if supports_view_formats {
+        format.remove_srgb_suffix()
+    } else {
+        format
+    }
+}
+
+fn configured_view_format(config: &wgpu::SurfaceConfiguration) -> wgpu::TextureFormat {
+    config
+        .view_formats
+        .first()
+        .copied()
+        .unwrap_or(config.format)
 }
 
 /// Configures `surface`, so that a failed configure never marks the surface configured or falls
@@ -1364,10 +1393,11 @@ impl WgpuRenderer {
             };
             match Self::surface_configuration(surface, &context.adapter, &context.device, &config) {
                 Ok((supported, transparent_alpha_mode, opaque_alpha_mode)) => {
-                    if supported.format != self.surface_config.format
+                    let view_format = configured_view_format(&supported);
+                    if view_format != core.target_format
                         || supported.alpha_mode != self.surface_config.alpha_mode
                     {
-                        core.rebuild_pipelines(supported.format, supported.alpha_mode);
+                        core.rebuild_pipelines(view_format, supported.alpha_mode);
                     }
                     self.surface_config = supported;
                     self.transparent_alpha_mode = transparent_alpha_mode;
@@ -1424,7 +1454,7 @@ impl WgpuRenderer {
             return;
         }
         self.surface_config.alpha_mode = new_alpha_mode;
-        let format = self.surface_config.format;
+        let format = configured_view_format(&self.surface_config);
 
         let Some(core) = self.core_mut() else {
             return;
@@ -1545,9 +1575,10 @@ impl WgpuRenderer {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
-        let frame_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let frame_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(core.target_format),
+            ..Default::default()
+        });
         let rendered = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT, None);
         if let Err(error) = &rendered {
             log::error!("{error:#}");
@@ -3096,7 +3127,7 @@ impl WgpuRenderer {
             }
         };
         if alpha_mode_changed {
-            core.rebuild_pipelines(self.surface_config.format, alpha_mode);
+            core.rebuild_pipelines(configured_view_format(&self.surface_config), alpha_mode);
         }
         surface.configure(&core.resources.device, &self.surface_config);
         self.surface_configured = true;
@@ -3935,6 +3966,19 @@ mod tests {
     }
 
     #[test]
+    fn srgb_surface_views_preserve_shader_output_encoding() {
+        use wgpu::TextureFormat;
+        for (surface, unorm) in [
+            (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm),
+            (TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm),
+        ] {
+            assert_eq!(surface_view_format(surface, true), unorm);
+            assert_eq!(surface_view_format(surface, false), surface);
+            assert_eq!(surface_view_format(unorm, true), unorm);
+        }
+    }
+
+    #[test]
     fn build_in_parallel_returns_results_in_job_order() {
         // More jobs than workers, and jobs that finish out of order.
         let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..9_usize)
@@ -3999,6 +4043,353 @@ mod tests {
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     #[cfg(target_os = "linux")]
     const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    #[cfg(target_os = "linux")]
+    fn save_visual_capture(image: &image::RgbaImage, name: &str) -> anyhow::Result<()> {
+        if let Some(directory) = std::env::var_os("GPUI_VISUAL_TEST_CAPTURE_DIR") {
+            image.save(std::path::PathBuf::from(directory).join(name))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_gradients_mix_in_the_requested_color_space() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 257., 96., gpui::black()));
+        for (row, space) in [ColorSpace::Srgb, ColorSpace::Oklab]
+            .into_iter()
+            .enumerate()
+        {
+            let mut quad = solid_quad(0., row as f32 * 48., 257., 48., gpui::black());
+            quad.background = linear_gradient(
+                90.,
+                linear_color_stop(gpui::black(), 0.),
+                linear_color_stop(gpui::white(), 1.),
+            )
+            .color_space(space);
+            scene.insert_primitive(quad);
+        }
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(257, 96))?;
+        save_visual_capture(&image, "gradient.png")?;
+        assert_pixel(&image, 128, 25, [128, 128, 128, 255]);
+        assert_pixel(&image, 128, 73, [99, 99, 99, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_gradients_project_the_box_and_honor_hard_stops() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        for (row, from, to) in [(0., 0., 1.), (40., 0.4, 0.4), (80., 0.4, 0.2)] {
+            let mut quad = solid_quad(0., row, 120., 40., gpui::black());
+            quad.background = linear_gradient(
+                45.,
+                linear_color_stop(gpui::red(), from),
+                linear_color_stop(gpui::blue(), to),
+            );
+            scene.insert_primitive(quad);
+        }
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(120, 120))?;
+        // In this 45-degree gradient progress is (x + 40 - y) / 160 at pixel centers.
+        for row in [40, 80] {
+            assert_pixel(&image, 57, row + 38, RED);
+            assert_pixel(&image, 60, row + 20, BLUE);
+        }
+        assert_pixel(&image, 19, 9, [175, 0, 80, 255]);
+        assert_pixel(&image, 79, 29, [112, 0, 143, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_cardinal_hard_stops_never_split_a_line() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        // Odd sizes put a whole line of pixel centers on the 0.5 stop.
+        const LONG: u32 = 257;
+        const SHORT: u32 = 9;
+        const CENTER: u32 = SHORT / 2;
+        let is_close = |actual: [u8; 4], expected: [u8; 4]| {
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 3)
+        };
+        let mut failures = Vec::new();
+        for angle in [0., 90., 180., 270., -90., 450.] {
+            let vertical = angle == 0. || angle == 180.;
+            let (width, height) = if vertical {
+                (LONG, SHORT)
+            } else {
+                (SHORT, LONG)
+            };
+            // Whether progress grows with the coordinate across the line.
+            let forward = angle == 90. || angle == 180. || angle == 450.;
+            for end in [0.5, 0.2] {
+                let mut scene = Scene::default();
+                let mut quad = solid_quad(0., 0., width as f32, height as f32, gpui::black());
+                quad.background = linear_gradient(
+                    angle,
+                    linear_color_stop(gpui::red(), 0.5),
+                    linear_color_stop(gpui::blue(), end),
+                );
+                scene.insert_primitive(quad);
+                scene.finish();
+                let image = renderer
+                    .render_scene_to_image(&scene, device_size(width as i32, height as i32))?;
+                for (line, expected) in [
+                    (CENTER - 1, if forward { RED } else { BLUE }),
+                    (CENTER, BLUE),
+                    (CENTER + 1, if forward { BLUE } else { RED }),
+                ] {
+                    let wrong = (0..LONG)
+                        .filter(|&along| {
+                            let (x, y) = if vertical {
+                                (along, line)
+                            } else {
+                                (line, along)
+                            };
+                            !is_close(image.get_pixel(x, y).0, expected)
+                        })
+                        .count();
+                    if wrong > 0 {
+                        failures.push(format!(
+                            "{angle} degrees, stops 0.5 and {end}, line {line}: {wrong} of {LONG}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "wrong pixels: {failures:#?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_shadows_dither_fractional_alpha_and_preserve_endpoints() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        // The headless target is opaque, so read each shadow's alpha through a white backdrop.
+        scene.insert_primitive(solid_quad(0., 0., 24., 8., gpui::white()));
+        for (x, opacity) in [(0., 0.), (8., 63.5 / 255.), (16., 1.)] {
+            let bounds = solid_quad(x, 0., 8., 8., gpui::black()).bounds;
+            scene.insert_primitive(Shadow {
+                order: 0,
+                blur_radius: 0.0.into(),
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+                color: gpui::black().opacity(opacity),
+                shape_bounds: bounds,
+                shape_corner_radii: Corners::default(),
+                inset: false.into(),
+                pad: 0,
+            });
+        }
+
+        let backdrop = solid_quad(0., 8., 480., 240., gpui::rgb(0x444444).into());
+        let mut popover = solid_quad(108., 49., 264., 132., gpui::rgb(0x292929).into());
+        popover.corner_radii = Corners::all(12.0.into());
+        let shadow_shape = popover.bounds + Point::new(0.0.into(), 12.0.into());
+        scene.insert_primitive(backdrop);
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: 24.0.into(),
+            bounds: shadow_shape.dilate(72.0.into()),
+            content_mask: backdrop.content_mask,
+            corner_radii: Corners::default(),
+            color: gpui::black().opacity(0.56),
+            shape_bounds: shadow_shape,
+            shape_corner_radii: popover.corner_radii,
+            inset: false.into(),
+            pad: 0,
+        });
+        scene.insert_primitive(popover);
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(480, 248))?;
+        save_visual_capture(&image, "shadow.png")?;
+        let mut levels = [false; 2];
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(image.get_pixel(x, y).0, [255; 4]);
+                assert_eq!(image.get_pixel(x + 16, y).0, BLACK);
+                let [r, g, b, _] = image.get_pixel(x + 8, y).0;
+                assert_eq!([g, b], [r, r]);
+                assert!((191..=192).contains(&r), "unexpected level {r}");
+                levels[usize::from(r - 191)] = true;
+            }
+        }
+        // Undithered, the 191.5 between these levels rounds the same way everywhere.
+        assert_eq!(levels, [true, true]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_sprites_sample_only_inside_their_atlas_tiles() -> anyhow::Result<()> {
+        use gpui::{
+            AtlasKey, AtlasTile, ImageId, PlatformAtlas, RenderGlyphParams, RenderImageParams,
+            RenderSvgParams, TransformationMatrix,
+        };
+        use std::borrow::Cow;
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.core.atlas.clone();
+        let insert = |key, data: Vec<u8>| -> anyhow::Result<AtlasTile> {
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((device_size(2, 2), Cow::Borrowed(&data))))
+                })?
+                .context("atlas fixture tile missing")
+        };
+        let image = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let svg = |name: &'static str| {
+            AtlasKey::Svg(RenderSvgParams {
+                path: name.into(),
+                size: device_size(2, 2),
+            })
+        };
+        let lcd = |id| {
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: gpui::FontId(1),
+                glyph_id: gpui::GlyphId(id),
+                font_size: gpui::px(14.),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            })
+        };
+        let red = insert(image(1), [0, 0, 255, 255].repeat(4))?;
+        let blue = insert(image(2), [255, 0, 0, 255].repeat(4))?;
+        let blank_svg = insert(svg("blank.svg"), vec![0; 4])?;
+        let solid_svg = insert(svg("solid.svg"), vec![255; 4])?;
+        let blank_lcd = insert(lcd(1), vec![0; 16])?;
+        let solid_lcd = insert(lcd(2), vec![255; 16])?;
+        assert_eq!(red.texture_id, blue.texture_id);
+        assert_eq!(blank_svg.texture_id, solid_svg.texture_id);
+        assert_eq!(blank_lcd.texture_id, solid_lcd.texture_id);
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 384., 64., gpui::black()));
+        for (tile, x) in [(red, 0.), (blue, 64.)] {
+            let bounds = solid_quad(x, 0., 64., 64., gpui::black()).bounds;
+            scene.insert_primitive(PolychromeSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                grayscale: false.into(),
+                opacity: 1.,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            });
+        }
+        for (tile, x) in [(blank_svg, 128.), (solid_svg, 192.)] {
+            let bounds = solid_quad(x, 0., 64., 64., gpui::black()).bounds;
+            scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: gpui::red(),
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        for (tile, x) in [(blank_lcd, 256.), (solid_lcd, 320.)] {
+            let bounds = solid_quad(x, 0., 64., 64., gpui::black()).bounds;
+            scene.insert_primitive(SubpixelSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: gpui::white(),
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(384, 64))?;
+        let samples = [
+            (0, 0),
+            (32, 0),
+            (63, 0),
+            (0, 63),
+            (32, 63),
+            (63, 63),
+            (0, 32),
+            (63, 32),
+        ];
+        let mut bleed = Vec::new();
+        for (index, (kind, expected)) in [
+            ("red image", RED),
+            ("blue image", BLUE),
+            ("transparent SVG", BLACK),
+            ("red SVG", RED),
+            ("transparent LCD glyph", BLACK),
+            ("white LCD glyph", [255; 4]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let observed = samples.map(|(x, y)| image.get_pixel(x + index as u32 * 64, y).0);
+            if let Some(pixel) = observed.into_iter().find(|pixel| {
+                pixel
+                    .iter()
+                    .zip(expected)
+                    .any(|(actual, expected)| actual.abs_diff(expected) > 3)
+            }) {
+                bleed.push((kind, pixel, expected));
+            }
+        }
+        assert!(bleed.is_empty(), "atlas edge pixels: {bleed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn fragment_shaders_use_flat_varyings_for_instance_data() {
+        for source in [STORAGE_BUFFER_SHADERS, WEBGL_SHADERS] {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap();
+            for name in ["fs_quad", "fs_shadow", "fs_underline", "fs_poly_sprite"] {
+                let index = module
+                    .entry_points
+                    .iter()
+                    .position(|entry| entry.name == name)
+                    .unwrap();
+                let usage = info.get_entry_point(index);
+                for (handle, global) in module.global_variables.iter() {
+                    if global
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.group == 1)
+                    {
+                        assert!(usage[handle].is_empty(), "{name} reads instance data");
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
