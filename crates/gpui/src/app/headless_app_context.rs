@@ -10,9 +10,9 @@
 
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    Context, Entity, EntityId, ForegroundExecutor, Global, HeadlessRendererFactory, Pixels,
+    PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher,
+    TestPlatform, TextSystem, Window, WindowBounds, WindowHandle, WindowOptions,
     app::{GpuiBorrow, GpuiMode, test_context::test_window},
 };
 use anyhow::Result;
@@ -77,8 +77,7 @@ impl HeadlessAppContext {
         let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
 
-        let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
-            Box::new(renderer_factory);
+        let renderer_factory: HeadlessRendererFactory = Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
             background_executor.clone(),
             foreground_executor.clone(),
@@ -137,6 +136,17 @@ impl HeadlessAppContext {
         scale_factor: f32,
     ) {
         test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+    }
+
+    /// Simulates whether the window's display has a known subpixel layout, see
+    /// [`TestWindow::simulate_subpixel_rendering_support`](crate::TestWindow::simulate_subpixel_rendering_support).
+    /// Text already painted changes when the window is next refreshed.
+    pub fn simulate_window_subpixel_rendering_support(
+        &mut self,
+        window: AnyWindowHandle,
+        supported: bool,
+    ) {
+        test_window(&self.app, window).simulate_subpixel_rendering_support(supported);
     }
 
     /// Advances the simulated clock.

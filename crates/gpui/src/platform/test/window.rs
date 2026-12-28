@@ -9,7 +9,6 @@ use crate::{
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
-#[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -22,6 +21,8 @@ use std::{
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    #[cfg(test)]
+    a11y_tree_updates: usize,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -43,6 +44,7 @@ pub(crate) struct TestWindowState {
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    subpixel_rendering_supported: bool,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
@@ -138,6 +140,8 @@ impl TestWindow {
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            #[cfg(test)]
+            a11y_tree_updates: 0,
             bounds: params.bounds,
             display,
             platform,
@@ -156,6 +160,7 @@ impl TestWindow {
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
+            subpixel_rendering_supported: false,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
             hover_status_change_callback: None,
@@ -403,6 +408,12 @@ impl TestWindow {
         self.simulate_resize(size);
     }
 
+    /// Simulates a display whose subpixel layout the window knows, so text may be drawn with
+    /// subpixel antialiasing. Windows start without one, which keeps text grayscale.
+    pub fn simulate_subpixel_rendering_support(&self, supported: bool) {
+        self.0.lock().subpixel_rendering_supported = supported;
+    }
+
     /// How many native views are attached to the window.
     pub fn attached_native_view_count(&self) -> usize {
         self.0.lock().attached_native_views.get()
@@ -547,11 +558,22 @@ impl TestWindow {
     pub fn set_external_drag_ready_handler(&self, handler: impl Fn() -> bool + 'static) {
         self.0.lock().external_drag_ready_handler = Some(Rc::new(handler));
     }
+
+    /// How many accessibility trees the window handed to the platform.
+    #[cfg(test)]
+    pub(crate) fn a11y_tree_updates(&self) -> usize {
+        self.0.lock().a11y_tree_updates
+    }
 }
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    #[cfg(test)]
+    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {
+        self.0.lock().a11y_tree_updates += 1;
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
@@ -685,7 +707,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        self.0.lock().subpixel_rendering_supported
     }
 
     fn get_title(&self) -> String {
@@ -944,7 +966,6 @@ impl PlatformWindow for TestWindow {
         self.0.lock().sprite_atlas.clone()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<RgbaImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();

@@ -28,20 +28,24 @@ use ashpd::{
 };
 use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
 use futures::channel::oneshot;
-use gpui_util::{ResultExt as _, collections::FxHashMap, new_std_command};
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
+#[cfg(feature = "headless-renderer")]
+use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
+
 use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, Keymap, Menu, MenuItem, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -100,7 +104,7 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    feature = "text-system" => crate::linux::CosmicTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
@@ -153,7 +157,7 @@ impl LinuxCommon {
 
         let text_system = Arc::new(cfg_select! {
             // Omarchy: fonts are read through fontconfig when first used, not all parsed at startup.
-            any(feature = "wayland", feature = "x11") => {
+            feature = "text-system" => {
                 LinuxTextSystem::new_on_demand("IBM Plex Sans")
             }
             _ => LinuxTextSystem::new(),
@@ -386,6 +390,31 @@ pub(crate) fn take_startup_environment_before_threads() {
     process_startup_environment();
 }
 
+fn headless_windows(common: &RefCell<LinuxCommon>) -> HeadlessWindows {
+    let common = common.borrow();
+    HeadlessWindows::new(
+        common.foreground_executor.clone(),
+        common.background_executor.clone(),
+    )
+}
+
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    let windows = headless_windows(common);
+    // An app that names no backend gets no renderer, so it never loads a graphics driver.
+    #[cfg(feature = "headless-renderer")]
+    let windows = windows.with_renderer(Box::new(|| match HeadlessBackend::from_env()? {
+        Some(_) => headless_renderer(),
+        None => Ok(None),
+    }));
+    DisplayConnection::Headless(windows)
+}
+
+#[cfg(feature = "headless-renderer")]
+fn headless_renderer() -> Result<Option<Box<dyn gpui::PlatformHeadlessRenderer>>> {
+    let renderer = WgpuHeadlessRenderer::from_env()?;
+    Ok(renderer.map(|renderer| Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
@@ -394,9 +423,18 @@ impl LinuxPlatform {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .unwrap_or_default();
+        Self::with_startup_environment(allowed_modes, startup)
+    }
+
+    /// Like [`Self::new`], but leaves the environment of the process as it is.
+    fn with_startup_environment(
+        allowed_modes: WindowingModes,
+        startup: StartupEnvironment,
+    ) -> Self {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
+        let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
@@ -404,13 +442,35 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: RefCell::new(connection),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
             pending_mode: RefCell::new(None),
             transition_waiter: RefCell::new(None),
         }
+    }
+
+    /// Creates a platform that opens windows without calling `run`: on the display server the
+    /// process environment names, or offscreen if it names none or names a headless backend.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the display server can't be reached.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn for_visual_test() -> Self {
+        // Tests start with other threads running, so the environment must not be edited.
+        let platform =
+            Self::with_startup_environment(WindowingModes::all(), StartupEnvironment::default());
+        if std::env::var_os(HeadlessBackend::ENV).is_none_or(|name| name.is_empty()) {
+            platform.connect_initially();
+        }
+        if platform.connection.borrow().is_headless() {
+            let windows =
+                headless_windows(&platform.common).with_renderer(Box::new(headless_renderer));
+            platform.replace_connection(DisplayConnection::Headless(windows));
+        }
+        platform
     }
 
     /// Connects in the initial mode, before the app finishes launching.
@@ -552,7 +612,7 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    self.replace_connection(headless_connection(&self.common));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -625,7 +685,7 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        self.replace_connection(headless_connection(&self.common));
     }
 }
 
@@ -894,7 +954,10 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
-        self.connection.borrow().open_window(handle, options)
+        let appearance = self.window_appearance();
+        self.connection
+            .borrow()
+            .open_window(handle, options, appearance)
     }
 
     fn open_url(&self, url: &str) {
@@ -911,10 +974,10 @@ impl Platform for LinuxPlatform {
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
-        #[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+        #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
         let _ = (
             done_tx.send(Err(anyhow!(
-                "the file picker requires the xdg-portal feature"
+                "the file picker requires the xdg-portal feature and a display backend"
             ))),
             options,
         );
@@ -977,10 +1040,10 @@ impl Platform for LinuxPlatform {
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
-        #[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+        #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
         let _ = (
             done_tx.send(Err(anyhow!(
-                "the file picker requires the xdg-portal feature"
+                "the file picker requires the xdg-portal feature and a display backend"
             ))),
             directory,
             suggested_name,
@@ -2385,6 +2448,7 @@ async fn await_idle_sleep_prevention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
 
     #[test]
@@ -2441,6 +2505,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));
@@ -2651,9 +2716,13 @@ mod tests {
 mod display_mode_tests {
     use std::{cell::Cell, process::Command};
 
-    #[cfg(feature = "wayland")]
-    use gpui::{AppContext as _, Context, IntoElement, Render, Window, WindowOptions};
-    use gpui::{Application, AsyncApp, QuitMode};
+    use futures::{StreamExt as _, channel::mpsc};
+    use gpui::{
+        AppContext as _, Application, AsyncApp, Bounds, Context, IntoElement, QuitMode, Render,
+        Size, Window, WindowBounds, WindowOptions, point, size,
+    };
+    #[cfg(not(any(feature = "wayland", feature = "x11")))]
+    use gpui::{Pixels, px};
 
     use super::*;
 
@@ -2743,6 +2812,73 @@ mod display_mode_tests {
                         ))
                     });
                     assert_error_contains(attach.await, "failed to connect to Wayland compositor");
+                })
+            },
+        );
+    }
+
+    /// Reports the viewport size of every render.
+    struct SizeReporter(mpsc::UnboundedSender<Size<Pixels>>);
+
+    impl Render for SizeReporter {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.unbounded_send(window.viewport_size()).ok();
+            gpui::Empty
+        }
+    }
+
+    #[test]
+    fn headless_windows_run_frames_and_resize() {
+        run_scenario(
+            "headless_windows_run_frames_and_resize",
+            WindowingModes::HEADLESS,
+            |cx| {
+                Box::pin(async move {
+                    let initial = size(px(300.), px(200.));
+                    let bounds = Bounds::new(point(px(10.), px(20.)), initial);
+                    let (renders, mut rendered) = mpsc::unbounded();
+                    let window = cx
+                        .update(|cx| {
+                            let options = WindowOptions {
+                                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                                ..Default::default()
+                            };
+                            cx.open_window(options, |_, cx| cx.new(|_| SizeReporter(renders)))
+                        })
+                        .await
+                        .expect("headless mode opens headless windows");
+                    assert_eq!(rendered.next().await, Some(initial));
+                    window
+                        .update(cx, |_, window, cx| {
+                            assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+                            assert_eq!(window.appearance(), cx.window_appearance());
+                        })
+                        .expect("the window is open");
+
+                    // A callback scheduled from a frame needs a frame of its own.
+                    let (send, second_frame) = oneshot::channel();
+                    window
+                        .update(cx, |_, window, _| {
+                            window.on_next_frame(move |window, _| {
+                                window.on_next_frame(move |_, _| {
+                                    send.send(()).ok();
+                                });
+                            });
+                        })
+                        .expect("the window is open");
+                    second_frame.await.expect("the second frame ran");
+
+                    while rendered.try_recv().is_ok() {}
+                    window
+                        .update(cx, |_, _, cx| cx.notify())
+                        .expect("the window is open");
+                    assert_eq!(rendered.next().await, Some(initial));
+
+                    let resized = size(px(500.), px(400.));
+                    window
+                        .update(cx, |_, window, _| window.resize(resized))
+                        .expect("the window is open");
+                    assert_eq!(rendered.next().await, Some(resized));
                 })
             },
         );
@@ -4357,7 +4493,7 @@ mod startup_environment_tests {
 
         run_child(
             "prewarm_takes_the_startup_environment_out_of_the_process",
-            None,
+            &[],
         );
     }
 
@@ -4386,7 +4522,7 @@ mod startup_environment_tests {
 
         run_child(
             "taking_the_startup_environment_before_prewarm_is_idempotent",
-            None,
+            &[],
         );
     }
 
@@ -4419,12 +4555,33 @@ mod startup_environment_tests {
         for variable in ["GPUI_HEADLESS", "ZED_HEADLESS"] {
             run_child(
                 "headless_aliases_skip_prewarm_and_disable_windowing",
-                Some(variable),
+                &[(variable, "1")],
             );
         }
     }
 
-    fn run_child(name: &str, headless: Option<&str>) {
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn visual_tests_leave_the_startup_environment_alone() {
+        const BACKEND: &str = "GPUI_HEADLESS_BACKEND";
+        const SOCKET: (&str, &str) = ("WAYLAND_SOCKET", "0");
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Without a headless backend it connects to `WAYLAND_DISPLAY`, where nothing listens.
+            let platform = std::panic::catch_unwind(crate::visual_test_platform);
+            assert_eq!(platform.is_ok(), std::env::var_os(BACKEND).is_some());
+            // A platform that connects looks for the compositor's GPU next.
+            assert!(crate::linux::detect_compositor_gpu().is_none());
+            assert_eq!(std::env::var("XDG_ACTIVATION_TOKEN").as_deref(), Ok(TOKEN));
+            assert_eq!(std::env::var(SOCKET.0).as_deref(), Ok(SOCKET.1));
+            return;
+        }
+
+        for backend in [&[(BACKEND, "noop"), SOCKET][..], &[SOCKET]] {
+            run_child("visual_tests_leave_the_startup_environment_alone", backend);
+        }
+    }
+
+    fn run_child(name: &str, variables: &[(&str, &str)]) {
         // Test names don't include the crate's name.
         let module = module_path!()
             .split_once("::")
@@ -4439,10 +4596,9 @@ mod startup_environment_tests {
             .env("WAYLAND_DISPLAY", "gpui-headless-test")
             .env_remove("DISPLAY")
             .env_remove("ZED_HEADLESS")
-            .env_remove("GPUI_HEADLESS");
-        if let Some(variable) = headless {
-            command.env(variable, "1");
-        }
+            .env_remove("GPUI_HEADLESS")
+            .env_remove("GPUI_HEADLESS_BACKEND")
+            .envs(variables.iter().copied());
         #[allow(
             clippy::disallowed_methods,
             reason = "the test thread has nothing else to do while the child runs"
@@ -4451,7 +4607,7 @@ mod startup_environment_tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("1 passed"),
-            "child with {headless:?} failed\nstdout:\n{stdout}\nstderr:\n{}",
+            "child with {variables:?} failed\nstdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
         );
     }
