@@ -825,3 +825,82 @@ window allocates nothing, and the devtools tests hold it to that.
   or another cgroup that the app is moved to.
 - Without a trigger the monitor wakes every 10 seconds, also when the trims are
   turned off.
+
+## Wave 3B partial presents, compact glyphs, and shared pipelines
+
+Three changes to `crates/gpui_renderer_wgpu`, and a call to it from the Linux windows
+that lose their contents. What a window shows stays the same, pixel for pixel. This
+adds no dependency.
+
+### Partial damage on present
+
+A present now tells the compositor which parts of the window changed, through
+`Queue::present_with_damage` of wgpu. The window is still drawn as a whole.
+`src/damage.rs` compares the primitives of each frame with those of the last one:
+
+- A primitive is known by a fingerprint, a 64-bit hash of everything that decides its
+  pixels. `CommonOrder` finds a drawing order that both frames share, and what is in it
+  counts as unchanged. The areas of all other primitives, old and new, are damaged, so
+  an element that is inserted, removed, or moved in front of others does not damage the
+  rest.
+- The shared order is not always the longest one. Primitives with the same fingerprint
+  are paired in the order they come, and the longest order among these pairs is taken.
+  If the same primitive is drawn several times, more can be damaged than what changed.
+- An area is the bounds within the content mask, one pixel wider on each side for
+  antialiasing. The bounds of a shadow include how far its blur reaches. Those of a
+  transformed sprite come from its four corners, computed as in the shader. If a corner
+  is not finite, or a term of it is so large (2^20 pixels) that rounding could matter,
+  the sprite counts as covering the whole window.
+- A sprite is also damaged if its atlas tile is uploaded again, because a new image
+  can take the place of a removed one. The uploads are in a hash map with an entry for
+  each texture, so this takes one lookup for each upload and each sprite. It is skipped
+  if the whole window is damaged anyway.
+- At most 8 rectangles are reported. Those that touch are joined, and so are the
+  closest ones if there are more.
+- Everything is damaged in the first frame, after the surface is configured or
+  replaced, at a new size, after a change of the atlas generation or a released atlas
+  texture, and if more than 60% of the window changed. A new alpha mode configures
+  the surface. A new scale moves most primitives.
+- Everything is also damaged when a window may have lost what it showed.
+  `WgpuRenderer::invalidate_damage` does that. An X11 window calls it for each `Expose`
+  and when it is shown again, because an X server drops the contents of an unmapped
+  window and Mesa copies only the damaged part of a present. A hidden window keeps this
+  until its next frame. A Wayland window calls it when it is no longer suspended.
+- A frame that ran into a GPU error counts as presented, but it can have shown anything.
+  The next frame finds the error and damages everything.
+- Damage adds up over frames that are not presented, until a present works.
+
+This needs Vulkan with `VK_KHR_incremental_present`. Elsewhere nothing is compared,
+and presents stay whole. `GPUI_DISABLE_PARTIAL_DAMAGE=1` in the environment turns it
+off, to find out whether it causes a problem. Unset, empty, and `0` leave it on. Each
+window reads it when its renderer is created.
+
+### Compact glyphs
+
+A `MonochromeSprite` is 112 bytes, and a frame of text has thousands. Most of them are
+now uploaded as 24-byte instances: a position, a size, a place in the atlas, and the
+index of a 32-byte style with the color and content mask. `src/compact_sprites.rs`
+packs each batch as a whole, so there are as many draws as before. A batch stays as it
+is if it has more than 64 styles, a sprite with a transformation, or one whose size is
+not a whole number of pixels. So do all batches without storage buffers. The compact
+vertex shader expands an instance to a full sprite and then runs the same code.
+
+A frame of 5,000 glyphs in 8 colors uploads 120,576 bytes instead of 560,336.
+
+### Shared pipelines
+
+`WgpuContext` keeps the pipelines of its device, one set for each target format,
+alpha mode, and sample count, and for the depth prepass of tests. All windows of a
+context use them, so a second window compiles nothing, and neither does one that
+becomes transparent and opaque again. The pipeline for subpixel text is still built by
+the first frame that needs it, once for all windows, and sets that differ only in the
+alpha mode share it. The device keeps its sets until the context and every renderer on
+it are gone. A context that replaces a lost device starts with none.
+
+### Known limits
+
+- Subpixel sprites, the text of opaque windows on a display with subpixel order, are
+  not packed.
+- Comparing frames takes CPU time for each primitive: 0.06 ms for 5,000 glyphs where one
+  highlight changed, and 0.22 ms where every glyph moved. Packing 5,000 glyphs takes
+  about 0.04 ms.

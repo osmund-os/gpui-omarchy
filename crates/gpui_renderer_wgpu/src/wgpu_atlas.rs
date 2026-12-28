@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crate::WgpuContext;
+use crate::{WgpuContext, damage::UploadedAreas};
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(1024),
@@ -124,6 +124,25 @@ impl WgpuAtlas {
     /// Flushes pending uploads; copies above the direct threshold record into `encoder` before the frame draws.
     pub fn before_frame(&self, encoder: &mut wgpu::CommandEncoder) {
         self.state.lock().backend.flush_uploads(encoder);
+    }
+
+    /// Tells what became of tiles that a frame may still draw. Returns a different value than
+    /// before if any glyph or texture is gone. If `wanted` returns true for that value, sets
+    /// `uploads` to what the next [`Self::before_frame`] writes, and otherwise empties it.
+    pub(crate) fn pending_changes(
+        &self,
+        uploads: &mut UploadedAreas,
+        wanted: impl FnOnce((u64, u64)) -> bool,
+    ) -> (u64, u64) {
+        let state = self.state.lock();
+        let removals = (state.generation(), state.backend.dropped_texture_count);
+        uploads.clear();
+        if wanted(removals) {
+            for ((texture, _), upload) in &state.backend.pending_uploads {
+                uploads.add(*texture, upload.bounds);
+            }
+        }
+        removals
     }
 
     pub fn take_dropped_textures(&self) -> bool {
