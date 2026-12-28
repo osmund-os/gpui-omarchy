@@ -11,27 +11,28 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur,
     Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
     CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
-    DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
-    FrameFeedbackEvent, Global, GlobalElementId, GlyphId, GpuCompletion, GpuSpecs, Hsla, ImageId,
-    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
-    Keystroke, KeystrokeEvent, LayoutId, LineLayout, LineLayoutIndex, Modifiers,
-    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
-    PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PresentedFrames, Primitive,
-    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point,
+    DisplayId, Edges, Effect, ElementHoverState, Entity, EntityId, EventEmitter, FileDropEvent,
+    FontId, FrameFeedbackEvent, Global, GlobalElementId, GlyphId, GpuCompletion, GpuSpecs,
+    GroupHitbox, GroupHitboxes, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
+    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayout,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    PresentedFrames, Primitive, Priority, PromptButton, PromptLevel, Quad, Render,
+    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
     prelude::*,
     px, rems,
     rest::{BufferMarks, Rest, TrimBuffer, TrimLevel},
     size, transparent_black,
 };
+use crate::{ElementClickedState, MouseDownEvent};
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
@@ -58,7 +59,7 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     cmp,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
@@ -231,6 +232,15 @@ impl WindowInvalidator {
 
     pub fn is_dirty(&self) -> bool {
         self.inner.borrow().dirty
+    }
+
+    fn pending_views(&self) -> Ref<'_, FxHashSet<EntityId>> {
+        Ref::map(self.inner.borrow(), |inner| &inner.dirty_views)
+    }
+
+    pub(crate) fn any_pending(&self, view: EntityId, entities: &FxHashSet<EntityId>) -> bool {
+        let pending = self.pending_views();
+        pending.contains(&view) || !pending.is_disjoint(entities)
     }
 
     pub fn set_dirty(&self, dirty: bool) {
@@ -778,8 +788,115 @@ pub struct DismissEvent;
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub(crate) enum AnyMouseListener {
-    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
+    Window {
+        callback: Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
+        replayable: bool,
+    },
     Element(Box<ElementMouseListener>),
+    Hover(Box<HoverMouseListener>),
+    GroupHover(Box<GroupHoverListener>),
+    Active(Box<ActiveMouseListener>),
+}
+
+pub(crate) struct HoverMouseListener {
+    hitbox: HitboxId,
+    view: EntityId,
+    painted_hover: bool,
+    was_hovered: bool,
+    state: Option<Rc<RefCell<ElementHoverState>>>,
+}
+
+impl HoverMouseListener {
+    fn paints_hover(hovered: bool, window: &Window, cx: &App) -> bool {
+        hovered && !window.last_input_was_touch() && !cx.has_active_drag()
+    }
+}
+
+struct GroupMouseBinding {
+    name: SharedString,
+    hitbox: Option<GroupHitbox>,
+}
+
+impl GroupMouseBinding {
+    fn new(name: SharedString, cx: &mut App) -> Self {
+        let hitbox = GroupHitboxes::binding(&name, cx);
+        Self { name, hitbox }
+    }
+
+    fn reuse(&mut self, old_groups: &Range<usize>, group_start: usize, cx: &mut App) {
+        // Internal hitboxes replay with the subtree. Enclosing groups may have new hitboxes.
+        if let Some(hitbox) = &mut self.hitbox
+            && old_groups.contains(&hitbox.paint_index)
+        {
+            hitbox.paint_index = group_start + (hitbox.paint_index - old_groups.start);
+        } else {
+            self.hitbox = GroupHitboxes::binding(&self.name, cx);
+        }
+    }
+}
+
+pub(crate) struct GroupHoverListener {
+    group: GroupMouseBinding,
+    own_hitbox: Option<HitboxId>,
+    view: EntityId,
+    painted_hover: bool,
+    was_hovered: bool,
+    state: Option<Rc<RefCell<ElementHoverState>>>,
+}
+
+impl GroupHoverListener {
+    fn is_hovered(&self, window: &Window) -> bool {
+        self.group
+            .hitbox
+            .map(|hitbox| hitbox.id)
+            .or(self.own_hitbox)
+            .is_some_and(|hitbox| hitbox.is_hovered(window))
+    }
+
+    fn set_hovered(&mut self, hovered: bool) {
+        self.was_hovered = hovered;
+        if let Some(state) = &self.state {
+            state.borrow_mut().group = hovered;
+        }
+    }
+}
+
+pub(crate) struct ActiveMouseListener {
+    group: Option<GroupMouseBinding>,
+    element: HitboxId,
+    view: EntityId,
+    state: Rc<RefCell<ElementClickedState>>,
+}
+
+impl ActiveMouseListener {
+    fn dispatch(&self, event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App) {
+        let next = if phase == DispatchPhase::Bubble
+            && event.is::<MouseDownEvent>()
+            && !window.default_prevented()
+        {
+            let group = self
+                .group
+                .as_ref()
+                .and_then(|group| group.hitbox)
+                .is_some_and(|hitbox| hitbox.id.is_hovered(window));
+            let element = self.element.is_hovered(window);
+            let clicked = ElementClickedState { group, element };
+            if !clicked.is_clicked() {
+                return;
+            }
+            clicked
+        } else if phase == DispatchPhase::Capture
+            && event.is::<MouseUpEvent>()
+            && self.state.borrow().is_clicked()
+        {
+            ElementClickedState::default()
+        } else {
+            return;
+        };
+
+        *self.state.borrow_mut() = next;
+        cx.notify(self.view);
+    }
 }
 
 /// Keep the hitbox in the callback's allocation. It becomes available at paint,
@@ -824,7 +941,7 @@ impl AnyMouseListener {
             .and_then(PlatformInput::mouse_event)
             .unwrap_or(event);
         match self {
-            Self::Window(listener) => listener(event, phase, window, cx),
+            Self::Window { callback, .. } => callback(event, phase, window, cx),
             Self::Element(listener) => {
                 let hitbox = listener
                     .hitbox
@@ -832,6 +949,39 @@ impl AnyMouseListener {
                     .expect("listener registered without a hitbox");
                 (listener.callback)(event, phase, hitbox, window, cx);
             }
+            Self::Hover(listener)
+                if phase == DispatchPhase::Capture && event.is::<MouseMoveEvent>() =>
+            {
+                let hovered = listener.hitbox.is_hovered(window);
+                if hovered != listener.was_hovered
+                    || listener
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.borrow().element != hovered)
+                {
+                    listener.was_hovered = hovered;
+                    if let Some(state) = &listener.state {
+                        state.borrow_mut().element = hovered;
+                    }
+                    cx.notify(listener.view);
+                }
+            }
+            Self::GroupHover(listener)
+                if phase == DispatchPhase::Capture && event.is::<MouseMoveEvent>() =>
+            {
+                let hovered = listener.is_hovered(window);
+                if hovered != listener.was_hovered
+                    || listener
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.borrow().group != hovered)
+                {
+                    listener.set_hovered(hovered);
+                    cx.notify(listener.view);
+                }
+            }
+            Self::Active(listener) => listener.dispatch(event, phase, window, cx),
+            Self::Hover(_) | Self::GroupHover(_) => {}
         }
     }
 }
@@ -946,6 +1096,17 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
+    fn shifted(mut self, delta: Point<Pixels>, parent: ContentMask<Pixels>) -> Self {
+        if !delta.is_zero() {
+            self.bounds = self.bounds + delta;
+            if self.content_mask != parent {
+                self.content_mask.bounds =
+                    (self.content_mask.bounds + delta).intersect(&parent.bounds);
+            }
+        }
+        self
+    }
+
     /// Checks if the hitbox is currently hovered. Returns `false` during keyboard input modality
     /// so that keyboard navigation suppresses hover highlights. Except when handling
     /// `ScrollEvent`, this is typically what you want when determining whether to handle mouse
@@ -1157,7 +1318,7 @@ pub(crate) struct DeferredDraw {
 
 /// How many cached views a frame reused, from [`Window::frame_cache_stats`].
 ///
-/// Only views that ask for caching count, such as [`Entity::cached`]. A reused view counts once,
+/// Only subtrees that ask for caching count, such as [`Entity::cached`] and [`crate::memo`]. A reused subtree counts once,
 /// whatever cached views it contains.
 #[cfg(any(test, feature = "test-support", feature = "devtools"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1194,6 +1355,8 @@ pub(crate) struct Frame {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
+    non_translatable_prepaint_count: usize,
+    group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
@@ -1226,9 +1389,12 @@ pub(crate) struct PrepaintStateIndex {
     hitboxes_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
+    non_translatable_prepaint_count: usize,
     dispatch_tree_index: usize,
+    dispatch_parent: Option<DispatchNodeId>,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    a11y: a11y::PrepaintIndex,
 }
 
 #[derive(Clone, Default)]
@@ -1237,6 +1403,7 @@ pub(crate) struct PaintIndex {
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
+    group_hitbox_count: usize,
     input_handlers_index: usize,
     window_control_hitboxes_index: usize,
     cursor_styles_index: usize,
@@ -1250,6 +1417,52 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
+    a11y: usize,
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    painted_texts_index: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplayOffset {
+    pub(crate) logical: Point<Pixels>,
+    pub(crate) physical: Point<Pixels>,
+    pub(crate) device: Point<ScaledPixels>,
+}
+
+impl ReplayOffset {
+    pub(crate) fn new(
+        logical: Point<Pixels>,
+        raw_device: Point<ScaledPixels>,
+        mirrored: bool,
+        scale: f32,
+    ) -> Option<Self> {
+        // Permit only the arithmetic error of subtracting/scaling logical positions.
+        const EPSILON: f32 = 0.0001;
+        let physical = point(if mirrored { -logical.x } else { logical.x }, logical.y);
+        let scaled = logical.map(|value| value.0 * scale);
+        let device = scaled.map(f32::round);
+        let matches = |raw: f32, snapped: f32| (raw - snapped).abs() <= EPSILON;
+        if !matches(scaled.x, device.x)
+            || !matches(scaled.y, device.y)
+            || !matches(raw_device.x.0, device.x)
+            || !matches(raw_device.y.0, device.y)
+        {
+            return None;
+        }
+        // A nonzero logical move that rounds to zero still changes hit testing.
+        if (logical.x != px(0.) && device.x == 0.) || (logical.y != px(0.) && device.y == 0.) {
+            return None;
+        }
+        let device = point(
+            ScaledPixels(if mirrored { -device.x } else { device.x }),
+            ScaledPixels(device.y),
+        );
+        Some(Self {
+            logical,
+            physical,
+            device,
+        })
+    }
 }
 
 impl Frame {
@@ -1272,6 +1485,8 @@ impl Frame {
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
+            non_translatable_prepaint_count: 0,
+            group_hitbox_count: 0,
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
@@ -1314,6 +1529,8 @@ impl Frame {
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
+        self.non_translatable_prepaint_count = 0;
+        self.group_hitbox_count = 0;
         self.tab_stops.clear();
         self.focus = None;
 
@@ -1777,6 +1994,8 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_draw_id: u64,
+    mouse_dispatch_frame: Option<u64>,
+    hover_repaints: SmallVec<[EntityId; 4]>,
     /// The app asked for another size, which the platform may apply later.
     resize_requested: bool,
     next_hitbox_id: HitboxId,
@@ -1786,6 +2005,7 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    pub(crate) directly_notified: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2299,6 +2519,7 @@ impl Window {
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        let a11y_adapter_reset = Arc::new(AtomicBool::new(false));
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
@@ -2320,8 +2541,10 @@ impl Window {
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
+                    let adapter_reset = a11y_adapter_reset.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
+                        adapter_reset.store(true, SeqCst);
                         active_flag.store(true, SeqCst);
                         activation_sender
                             .send_blocking(())
@@ -3078,6 +3301,8 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_draw_id: 0,
+            mouse_dispatch_frame: None,
+            hover_repaints: SmallVec::new(),
             resize_requested: false,
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -3086,6 +3311,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            directly_notified: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -3145,6 +3371,7 @@ impl Window {
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
                 a11y_active_flag,
+                a11y_adapter_reset,
                 accessibility_force_disabled,
                 initial_window_title,
             ),
@@ -3282,15 +3509,17 @@ impl ContentMask<Pixels> {
 
 impl Window {
     fn mark_view_dirty(&mut self, view_id: EntityId) {
-        // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
-        // should already be dirty.
-        for view_id in self
-            .rendered_frame
-            .dispatch_tree
-            .view_path_reversed(view_id)
-        {
-            if !self.dirty_views.insert(view_id) {
-                break;
+        // Entities read during a draw may have no dispatch node of their own.
+        if self.dirty_views.insert(view_id) {
+            for ancestor in self
+                .rendered_frame
+                .dispatch_tree
+                .view_path_reversed(view_id)
+                .skip(1)
+            {
+                if !self.dirty_views.insert(ancestor) {
+                    break;
+                }
             }
         }
     }
@@ -4156,7 +4385,7 @@ impl Window {
     /// Builds the accessibility tree from the next frame on, even without assistive technology, for
     /// [`Self::last_a11y_update`]. The platform doesn't receive a tree it didn't request.
     ///
-    /// Like assistive technology, this turns off view caching. It does nothing in an app made by
+    /// It does nothing in an app made by
     /// [`Application::new_inaccessible`](crate::Application::new_inaccessible).
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     pub fn set_a11y_inspected(&mut self, inspected: bool) {
@@ -4707,6 +4936,7 @@ impl Window {
             return;
         }
 
+        self.next_frame.scene.record_replay_bounds(underline.bounds);
         let bounds = underline.bounds.intersect(&underline.content_mask.bounds);
         if bounds.is_empty() {
             return;
@@ -5109,8 +5339,33 @@ impl Window {
 
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
-    #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let clear = self.draw_frame(cx);
+        if !self.invalidate_hover_repaints() {
+            return clear;
+        }
+
+        // Sibling hitboxes are only known after prepaint. Correct stale replay
+        // before presenting, with at most one extra pass for this draw.
+        clear.clear(cx);
+        let clear = self.draw_frame(cx);
+        if self.invalidate_hover_repaints() {
+            self.invalidator.set_dirty(true);
+        }
+        clear
+    }
+
+    fn invalidate_hover_repaints(&mut self) -> bool {
+        let views = mem::take(&mut self.hover_repaints);
+        for &view in &views {
+            self.directly_notified.insert(view);
+            self.mark_view_dirty(view);
+        }
+        !views.is_empty()
+    }
+
+    #[profiling::function]
+    fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
         self.frame_time = cx.background_executor().now();
         self.next_draw_id = self.next_draw_id.wrapping_add(1).max(1);
         self.next_frame.frame_id = self.next_draw_id;
@@ -5132,6 +5387,8 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        // Dispatch holds the old frame's mouse callbacks, including deferred ranges.
+        self.refreshing |= self.mouse_dispatch_frame == Some(self.rendered_frame.frame_id);
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -5191,6 +5448,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.directly_notified.clear();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -5328,6 +5586,7 @@ impl Window {
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
         for entity in views.drain() {
+            self.directly_notified.insert(entity);
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
@@ -5565,16 +5824,15 @@ impl Window {
                 scale_factor: self.scale_factor,
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
-            // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info);
-
-            if should_send_a11y_update {
+            if let Some(tree_update) = self.a11y.end_frame(frame_info, should_send_a11y_update) {
                 log::debug!(
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
                 );
                 self.platform_window.a11y_tree_update(tree_update);
             }
+        } else {
+            self.a11y.clear_inactive();
         }
     }
 
@@ -5718,7 +5976,7 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, ReplayOffset::default());
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -5777,12 +6035,16 @@ impl Window {
                             window.with_rem_size(Some(deferred_draw.rem_size), |window| {
                                 element.paint(window, cx);
                             });
-                        })
-                    })
+                        });
+                    });
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(
+                    deferred_draw.paint_range.clone(),
+                    ReplayOffset::default(),
+                    cx,
+                );
             }
             let paint_end = self.paint_index();
             self.mirror.scope = previous_scope;
@@ -5798,17 +6060,49 @@ impl Window {
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
+            non_translatable_prepaint_count: self.next_frame.non_translatable_prepaint_count,
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
+            dispatch_parent: self.next_frame.dispatch_tree.active_node_id(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            a11y: self.a11y.prepaint_index(),
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+    pub(crate) fn record_non_translatable_prepaint(&mut self) {
+        self.invalidator.debug_assert_prepaint();
+        self.next_frame.non_translatable_prepaint_count += 1;
+    }
+
+    pub(crate) fn deferred_draws_are_dirty(&self, range: &Range<PrepaintStateIndex>) -> bool {
+        let pending = self.invalidator.pending_views();
+        (!self.directly_notified.is_empty() || !pending.is_empty())
+            && self.rendered_frame.deferred_draws
+                [range.start.deferred_draws_index..range.end.deferred_draws_index]
+                .iter()
+                .any(|draw| {
+                    !draw.accessed_entities.is_disjoint(&self.directly_notified)
+                        || !draw.accessed_entities.is_disjoint(&pending)
+                        || self.deferred_draws_are_dirty(&draw.prepaint_range)
+                })
+    }
+
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        offset: ReplayOffset,
+    ) {
+        let mask = self.content_mask();
+        // Same-origin replay must carry the marker into enclosing cache ranges.
+        self.next_frame.non_translatable_prepaint_count +=
+            range.end.non_translatable_prepaint_count - range.start.non_translatable_prepaint_count;
+        self.a11y
+            .reuse_prepaint(range.start.a11y..range.end.a11y, offset.device);
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
-                .cloned(),
+                .cloned()
+                .map(|hitbox| hitbox.shifted(offset.logical, mask)),
         );
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
@@ -5831,6 +6125,14 @@ impl Window {
             self.focus,
         );
 
+        let parent = self.next_frame.dispatch_tree.active_node_id();
+        let rebase_parent = |node| {
+            if Some(node) == range.start.dispatch_parent {
+                parent.unwrap()
+            } else {
+                reused_subtree.refresh_node_id(node)
+            }
+        };
         for deferred in &self.rendered_frame.deferred_draws
             [range.start.deferred_draws_index..range.end.deferred_draws_index]
         {
@@ -5843,7 +6145,7 @@ impl Window {
                 self.next_frame
                     .mirror_input
                     .deferred_parents
-                    .push((reused_subtree.refresh_node_id(deferred.parent_node), *scope));
+                    .push((rebase_parent(deferred.parent_node), *scope));
             }
         }
 
@@ -5857,7 +6159,7 @@ impl Window {
                 .iter()
                 .map(|deferred_draw| DeferredDraw {
                     current_view: deferred_draw.current_view,
-                    parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
+                    parent_node: rebase_parent(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
@@ -5878,6 +6180,7 @@ impl Window {
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
+            group_hitbox_count: self.next_frame.group_hitbox_count,
             input_handlers_index: self.next_frame.input_handlers.len(),
             window_control_hitboxes_index: self.next_frame.window_control_hitboxes.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -5891,17 +6194,102 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
+            a11y: self.a11y.paint_index(),
+            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+            painted_texts_index: self.next_frame.painted_texts.len(),
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    pub(crate) fn can_shift_replay(
+        &self,
+        prepaint: &Range<PrepaintStateIndex>,
+        paint: &Range<PaintIndex>,
+        offset: ReplayOffset,
+        coverage: Bounds<ScaledPixels>,
+    ) -> bool {
+        if offset.logical.is_zero() {
+            return true;
+        }
+        // Every element in the range must opt in, and its recorded state must be movable.
+        if prepaint.start.non_translatable_prepaint_count
+            != prepaint.end.non_translatable_prepaint_count
+            || prepaint.start.deferred_draws_index != prepaint.end.deferred_draws_index
+            || prepaint.start.tooltips_index != prepaint.end.tooltips_index
+            || paint.start.input_handlers_index != paint.end.input_handlers_index
+            || self.rendered_frame.mouse_listeners
+                [paint.start.mouse_listeners_index..paint.end.mouse_listeners_index]
+                .iter()
+                .any(|entry| {
+                    matches!(
+                        entry,
+                        Some(AnyMouseListener::Window {
+                            replayable: false,
+                            ..
+                        })
+                    )
+                })
+        {
+            return false;
+        }
+        let mask = self.content_mask().bounds;
+        let physical_mask = self.replay_mask().bounds;
+        // If the inherited clip had already discarded geometry, rebuilding can reveal
+        // it. Also keep nested clip and device mask rounding invariant during replay.
+        let contains = |outer: Bounds<ScaledPixels>, inner: Bounds<ScaledPixels>| {
+            outer.left() <= inner.left()
+                && outer.top() <= inner.top()
+                && outer.right() >= inner.right()
+                && outer.bottom() >= inner.bottom()
+        };
+        (coverage.is_empty() || contains(physical_mask, coverage))
+            && (prepaint.start.hitboxes_index..prepaint.end.hitboxes_index).all(|index| {
+                let frame = &self.rendered_frame;
+                let hitbox = &frame.hitboxes[index];
+                let painted = if self.mirror.enabled {
+                    frame.mirror_input.bounds(index, hitbox)
+                } else {
+                    hitbox.bounds.intersect(&hitbox.content_mask.bounds)
+                };
+                // A new hit under a stationary pointer can change hover styling.
+                !painted.contains(&self.mouse_position)
+                    && !(painted + offset.physical).contains(&self.mouse_position)
+                    && mask.left() <= hitbox.bounds.left()
+                    && mask.top() <= hitbox.bounds.top()
+                    && mask.right() >= hitbox.bounds.right()
+                    && mask.bottom() >= hitbox.bounds.bottom()
+            })
+    }
+
+    pub(crate) fn record_clipped_paint_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.next_frame
+            .scene
+            .record_replay_bounds(self.cover_bounds(self.mirror.bounds(bounds)));
+    }
+
+    fn replay_mask(&self) -> ContentMask<ScaledPixels> {
+        if self.mirror.enabled {
+            self.mirror_mask()
+        } else {
+            self.snapped_content_mask()
+        }
+    }
+
+    pub(crate) fn reuse_paint(
+        &mut self,
+        range: Range<PaintIndex>,
+        offset: ReplayOffset,
+        cx: &mut App,
+    ) {
+        let mask = self.content_mask();
+        self.a11y
+            .reuse_paint(range.start.a11y..range.end.a11y, offset.physical);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support", feature = "devtools"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
             self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+                .record_debug_bounds(selector.clone(), *bounds + offset.logical);
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -5909,23 +6297,80 @@ impl Window {
                 .iter()
                 .cloned(),
         );
-        self.reuse_mirror_input(&range);
+        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+        self.next_frame.painted_texts.extend(
+            self.rendered_frame.painted_texts
+                [range.start.painted_texts_index..range.end.painted_texts_index]
+                .iter()
+                .cloned()
+                .map(|mut text| {
+                    if !offset.physical.is_zero() {
+                        let parent = if self.mirror.enabled {
+                            self.mirror.physical_mask()
+                        } else {
+                            mask.bounds
+                        };
+                        if text.clip != parent {
+                            text.clip = (text.clip + offset.physical).intersect(&parent);
+                        }
+                        for row in &mut text.rows {
+                            *row = *row + offset.physical;
+                        }
+                    }
+                    text
+                }),
+        );
+        self.reuse_mirror_input(&range, offset);
         self.next_frame.input_handlers.extend(
             self.rendered_frame.input_handlers
                 [range.start.input_handlers_index..range.end.input_handlers_index]
                 .iter_mut()
                 .map(|handler| handler.take()),
         );
-        self.next_frame.window_control_hitboxes.extend_from_slice(
-            &self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
-                ..range.end.window_control_hitboxes_index],
+        self.next_frame.window_control_hitboxes.extend(
+            self.rendered_frame.window_control_hitboxes[range.start.window_control_hitboxes_index
+                ..range.end.window_control_hitboxes_index]
+                .iter()
+                .map(|(area, hitbox)| (*area, hitbox.clone().shifted(offset.logical, mask))),
         );
-        self.next_frame.mouse_listeners.extend(
-            self.rendered_frame.mouse_listeners
-                [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
-                .iter_mut()
-                .map(|listener| listener.take()),
-        );
+        let old_groups = range.start.group_hitbox_count..range.end.group_hitbox_count;
+        let group_start = self.next_frame.group_hitbox_count;
+        self.next_frame.group_hitbox_count += old_groups.len();
+        for index in range.start.mouse_listeners_index..range.end.mouse_listeners_index {
+            let mut listener = self.rendered_frame.mouse_listeners[index].take();
+            match &mut listener {
+                Some(AnyMouseListener::Element(listener)) => {
+                    listener.hitbox = listener
+                        .hitbox
+                        .take()
+                        .map(|hitbox| hitbox.shifted(offset.logical, mask));
+                }
+                Some(AnyMouseListener::Hover(listener)) => {
+                    let hovered = listener.hitbox.is_hovered(self);
+                    listener.was_hovered = hovered;
+                    if HoverMouseListener::paints_hover(hovered, self, cx) != listener.painted_hover
+                    {
+                        self.hover_repaints.push(listener.view);
+                    }
+                }
+                Some(AnyMouseListener::GroupHover(listener)) => {
+                    listener.group.reuse(&old_groups, group_start, cx);
+                    let hovered = listener.is_hovered(self);
+                    listener.was_hovered = hovered;
+                    if hovered != listener.painted_hover {
+                        let view = listener.view;
+                        self.on_next_frame(move |_, cx| cx.notify(view));
+                    }
+                }
+                Some(AnyMouseListener::Active(listener)) => {
+                    if let Some(group) = &mut listener.group {
+                        group.reuse(&old_groups, group_start, cx);
+                    }
+                }
+                _ => {}
+            }
+            self.next_frame.mouse_listeners.push(listener);
+        }
         self.next_frame.accessed_element_states.extend(
             self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
                 ..range.end.accessed_element_states_index]
@@ -5939,10 +6384,20 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
-        );
+        let operations = range.start.scene_index..range.end.scene_index;
+        if offset.device.is_zero() {
+            self.next_frame
+                .scene
+                .replay(operations, &self.rendered_frame.scene);
+        } else {
+            let mask = self.replay_mask();
+            self.next_frame.scene.replay_range_shifted(
+                operations,
+                &self.rendered_frame.scene,
+                offset.device,
+                mask,
+            );
+        }
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
@@ -6586,6 +7041,7 @@ impl Window {
             self.mirror.quad(&mut quad, self.mirror_mask());
             self.record_mirror_quad(snapped_bounds, quad);
         }
+        self.next_frame.scene.record_replay_bounds(quad.bounds);
         self.insert_quad(quad);
     }
 
@@ -7585,6 +8041,16 @@ impl Window {
         bounds
     }
 
+    /// Read the origin before layout and scroll offsets are individually snapped.
+    pub(crate) fn raw_cache_origin(&self) -> Point<ScaledPixels> {
+        let layout_id = self.prepaint_layout_id.expect("cached element prepaint");
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .raw_layout_origin(layout_id)
+            + self.element_offset().scale(self.scale_factor())
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -7745,6 +8211,85 @@ impl Window {
         }
     }
 
+    pub(crate) fn push_group_hitbox(&mut self, name: SharedString, id: HitboxId, cx: &mut App) {
+        let paint_index = self.next_frame.group_hitbox_count;
+        self.next_frame.group_hitbox_count += 1;
+        GroupHitboxes::push(name, GroupHitbox { id, paint_index }, cx);
+    }
+
+    pub(crate) fn on_hover(
+        &mut self,
+        hitbox: HitboxId,
+        state: Option<Rc<RefCell<ElementHoverState>>>,
+        cx: &App,
+    ) {
+        let hovered = hitbox.is_hovered(self);
+        let listener = HoverMouseListener {
+            hitbox,
+            view: self.current_view(),
+            painted_hover: HoverMouseListener::paints_hover(hovered, self, cx),
+            was_hovered: hovered,
+            state,
+        };
+        self.next_frame
+            .mirror_input
+            .listeners
+            .push(self.mirror.scope);
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Hover(Box::new(listener))));
+    }
+
+    pub(crate) fn on_group_hover(
+        &mut self,
+        name: SharedString,
+        own_hitbox: Option<HitboxId>,
+        state: Option<Rc<RefCell<ElementHoverState>>>,
+        cx: &mut App,
+    ) {
+        let mut listener = GroupHoverListener {
+            group: GroupMouseBinding::new(name, cx),
+            own_hitbox,
+            view: self.current_view(),
+            painted_hover: false,
+            was_hovered: false,
+            state,
+        };
+        let hovered = listener.is_hovered(self);
+        listener.painted_hover = hovered;
+        listener.was_hovered = hovered;
+        self.next_frame
+            .mirror_input
+            .listeners
+            .push(self.mirror.scope);
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::GroupHover(Box::new(listener))));
+    }
+
+    pub(crate) fn on_active_mouse(
+        &mut self,
+        element: HitboxId,
+        group: Option<SharedString>,
+        state: Rc<RefCell<ElementClickedState>>,
+        cx: &mut App,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let listener = ActiveMouseListener {
+            group: group.map(|name| GroupMouseBinding::new(name, cx)),
+            element,
+            view: self.current_view(),
+            state,
+        };
+        self.next_frame
+            .mirror_input
+            .listeners
+            .push(self.mirror.scope);
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Active(Box::new(listener))));
+    }
+
     /// Register a mouse event listener on the window for the next frame. The type of event
     /// is determined by the first parameter of the given listener. When the next frame is rendered
     /// the listener will be cleared.
@@ -7752,23 +8297,47 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn on_mouse_event<Event: MouseEvent>(
         &mut self,
+        listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.register_mouse_event(listener, false);
+    }
+
+    // These handlers look up their hitbox by ID or use its live hover status.
+    pub(crate) fn on_replayable_mouse_event<Event: MouseEvent>(
+        &mut self,
+        listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.register_mouse_event(listener, true);
+    }
+
+    fn register_mouse_event<Event: MouseEvent>(
+        &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+        replayable: bool,
     ) {
         self.invalidator.debug_assert_paint();
-
         self.next_frame
             .mirror_input
             .listeners
             .push(self.mirror.scope);
         self.next_frame
             .mouse_listeners
-            .push(Some(AnyMouseListener::Window(Box::new(
-                move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+            .push(Some(AnyMouseListener::Window {
+                replayable,
+                callback: Box::new(move |event, phase, window, cx| {
                     if let Some(event) = event.downcast_ref() {
-                        listener(event, phase, window, cx)
+                        listener(event, phase, window, cx);
                     }
-                },
-            ))));
+                }),
+            }));
+    }
+
+    pub(crate) fn rendered_hitbox_bounds(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        self.rendered_frame
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.id == id)
+            .map(|hitbox| hitbox.bounds)
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -8457,6 +9026,8 @@ impl Window {
             return false;
         }
 
+        let frame_id = self.rendered_frame.frame_id;
+        let outer_dispatch_frame = self.mouse_dispatch_frame.replace(frame_id);
         let mut mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
         let released_drag_id = cx.active_drag_id().filter(|_| event.is::<MouseUpEvent>());
         let outer_released_drag_id = mem::replace(&mut self.released_drag_id, released_drag_id);
@@ -8497,7 +9068,10 @@ impl Window {
         }
 
         self.mirror.event_scope = None;
-        self.rendered_frame.mouse_listeners = mouse_listeners;
+        self.mouse_dispatch_frame = outer_dispatch_frame;
+        if self.rendered_frame.frame_id == frame_id {
+            self.rendered_frame.mouse_listeners = mouse_listeners;
+        }
 
         // Redraw the window so that the active drag follows the mouse cursor, or goes away.
         if cx.active_drag_id().is_some()
@@ -9615,31 +10189,22 @@ impl Window {
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
         self.a11y
-            .action_listeners
-            .entry(node_id)
-            .or_default()
-            .push((action, Box::new(listener)));
+            .record_action(node_id, action, Rc::new(RefCell::new(listener)));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
-        // Take listeners out temporarily so the closures can borrow Window
-        // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
-            let extra_data = request.data.as_ref();
-            let mut matched = false;
-            for (action, listener) in &mut listeners {
-                if *action == request.action {
-                    listener(extra_data, self, cx);
-                    matched = true;
+        // Keep each slot in the frame so a synchronous draw can replay it.
+        let listeners = self
+            .a11y
+            .listeners_for_action(request.target_node, request.action);
+        if !listeners.is_empty() {
+            for listener in listeners {
+                if let Ok(mut listener) = listener.try_borrow_mut() {
+                    listener(request.data.as_ref(), self, cx);
                 }
             }
-            self.a11y
-                .action_listeners
-                .insert(request.target_node, listeners);
-            if matched {
-                return;
-            }
+            return;
         }
 
         // Fall back to built-in action handling.
