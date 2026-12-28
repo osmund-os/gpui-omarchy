@@ -766,8 +766,64 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
-pub(crate) type AnyMouseListener =
-    Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
+pub(crate) enum AnyMouseListener {
+    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
+    Element(Box<ElementMouseListener>),
+}
+
+/// Keep the hitbox in the callback's allocation. It becomes available at paint,
+/// when the listener moves from the element into the rendered frame.
+pub(crate) struct ElementMouseListener<
+    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
+> {
+    hitbox: Option<Hitbox>,
+    callback: F,
+}
+
+impl ElementMouseListener {
+    pub(crate) fn new<E: MouseEvent>(
+        listener: impl Fn(&E, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+    ) -> Box<Self> {
+        Box::new(ElementMouseListener {
+            hitbox: None,
+            callback: move |event: &dyn Any,
+                            phase,
+                            hitbox: &Hitbox,
+                            window: &mut Window,
+                            cx: &mut App| {
+                if let Some(event) = event.downcast_ref() {
+                    listener(event, phase, hitbox, window, cx);
+                }
+            },
+        })
+    }
+}
+
+impl AnyMouseListener {
+    fn dispatch(
+        &mut self,
+        event: &dyn Any,
+        phase: DispatchPhase,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mapped = window.mirror_event(event);
+        let event = mapped
+            .as_ref()
+            .and_then(PlatformInput::mouse_event)
+            .unwrap_or(event);
+        match self {
+            Self::Window(listener) => listener(event, phase, window, cx),
+            Self::Element(listener) => {
+                let hitbox = listener
+                    .hitbox
+                    .as_ref()
+                    .expect("listener registered without a hitbox");
+                (listener.callback)(event, phase, hitbox, window, cx);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
@@ -1605,6 +1661,7 @@ pub struct Window {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
+    prepaint_layout_id: Option<LayoutId>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
@@ -2904,6 +2961,7 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            prepaint_layout_id: None,
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
@@ -5143,7 +5201,12 @@ impl Window {
 
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
-            self.a11y.begin_frame();
+            // Covers the whole window, so mirroring leaves it in place.
+            let viewport = Bounds::new(Point::default(), self.viewport_size);
+            self.a11y.begin_frame(crate::element::a11y_device_rect(
+                viewport,
+                self.scale_factor(),
+            ));
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -7207,6 +7270,30 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    /// Marks `layout_id` as the element being prepainted, so its resolved padding can be read.
+    #[inline]
+    pub(crate) fn with_prepaint_layout<R>(
+        &mut self,
+        layout_id: LayoutId,
+        prepaint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let parent = self.prepaint_layout_id.replace(layout_id);
+        let result = prepaint(self);
+        self.prepaint_layout_id = parent;
+        result
+    }
+
+    pub(crate) fn element_padding(&mut self) -> Edges<Pixels> {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("element padding requires prepaint");
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .snapped_padding(layout_id, scale_factor)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
@@ -7401,18 +7488,31 @@ impl Window {
             .mirror_input
             .listeners
             .push(self.mirror.scope);
-        self.next_frame.mouse_listeners.push(Some(Box::new(
-            move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                let mapped = window.mirror_event(event);
-                let event = mapped
-                    .as_ref()
-                    .and_then(PlatformInput::mouse_event)
-                    .unwrap_or(event);
-                if let Some(event) = event.downcast_ref() {
-                    listener(event, phase, window, cx)
-                }
-            },
-        )));
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Window(Box::new(
+                move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+                    if let Some(event) = event.downcast_ref() {
+                        listener(event, phase, window, cx)
+                    }
+                },
+            ))));
+    }
+
+    pub(crate) fn on_element_mouse_event(
+        &mut self,
+        hitbox: &Hitbox,
+        mut listener: Box<ElementMouseListener>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        listener.hitbox = Some(hitbox.clone());
+        self.next_frame
+            .mirror_input
+            .listeners
+            .push(self.mirror.scope);
+        self.next_frame
+            .mouse_listeners
+            .push(Some(AnyMouseListener::Element(listener)));
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
@@ -8059,7 +8159,7 @@ impl Window {
                 .copied()
                 .flatten();
             let listener = listener.as_mut().unwrap();
-            listener(event, DispatchPhase::Capture, self, cx);
+            listener.dispatch(event, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
                 break;
             }
@@ -8076,7 +8176,7 @@ impl Window {
                     .copied()
                     .flatten();
                 let listener = listener.as_mut().unwrap();
-                listener(event, DispatchPhase::Bubble, self, cx);
+                listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
                     break;
                 }
@@ -9159,21 +9259,16 @@ impl Window {
 
     /// Converts logical element bounds to AccessKit device-pixel bounds, applying the active mirror transform.
     pub(crate) fn a11y_rect(&self, bounds: Bounds<Pixels>) -> accesskit::Rect {
-        let scale = self.scale_factor();
-        let x0 = bounds.origin.x.0 * scale;
-        let x1 = (bounds.origin.x.0 + bounds.size.width.0) * scale;
-        let (x0, x1) = if self.mirror.enabled {
-            let span = self.mirror.scaled_span(ScaledPixels(x0)..ScaledPixels(x1));
-            (span.start.0, span.end.0)
-        } else {
-            (x0, x1)
-        };
-        accesskit::Rect {
-            x0: x0 as f64,
-            y0: (bounds.origin.y.0 * scale) as f64,
-            x1: x1 as f64,
-            y1: ((bounds.origin.y.0 + bounds.size.height.0) * scale) as f64,
+        let mut rect = crate::element::a11y_device_rect(bounds, self.scale_factor());
+        if self.mirror.enabled {
+            // Mirroring the rounded edges keeps them on the same device pixels as painted quads.
+            let span = self
+                .mirror
+                .scaled_span(ScaledPixels(rect.x0 as f32)..ScaledPixels(rect.x1 as f32));
+            rect.x0 = span.start.0 as f64;
+            rect.x1 = span.end.0 as f64;
         }
+        rect
     }
 
     /// Updates a previously recorded AccessKit node's bounds during paint if an active
@@ -12372,6 +12467,35 @@ mod tests {
         assert!(mime.image().is_none());
         let mime = mime.with_image(pixels.clone(), 2, 2, 1, (1, 1)).unwrap();
         assert_eq!(mime.image().unwrap().rgba().as_ref(), pixels.as_ref());
+    }
+
+    #[gpui::test]
+    fn a11y_root_node_covers_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        cx.simulate_accessibility_activation();
+
+        for window_size in [size(px(400.), px(300.)), size(px(250.), px(500.))] {
+            cx.simulate_resize(window_size);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.a11y.last_tree_update().unwrap();
+                let (_, root) = update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == super::a11y::ROOT_NODE_ID)
+                    .unwrap();
+                let scale_factor = window.scale_factor();
+                assert_eq!(
+                    root.bounds(),
+                    Some(accesskit::Rect {
+                        x0: 0.,
+                        y0: 0.,
+                        x1: f64::from(window_size.width.0 * scale_factor),
+                        y1: f64::from(window_size.height.0 * scale_factor),
+                    })
+                );
+            });
+        }
     }
 
     struct FileDragView {

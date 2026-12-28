@@ -10,14 +10,14 @@ use std::{
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Pixels, Point, Radians, SharedString, Size, SpriteAnimation,
-    StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint, heartbeat,
-    linear, point, px, quadratic, radians, size,
+    StyleRefinement, Styled, TransformationMatrix, Window, ease_in_out, ease_out_quint,
+    element::ElementBox, heartbeat, linear, point, px, quadratic, radians, size,
 };
 use gpui_util::ResultExt;
 
 /// An SVG element.
 pub struct Svg {
-    interactivity: Interactivity,
+    interactivity: ElementBox<Interactivity>,
     transformation: Option<TimedTransformation>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
@@ -29,7 +29,7 @@ pub struct Svg {
 #[track_caller]
 pub fn svg() -> Svg {
     Svg {
-        interactivity: Interactivity::new(),
+        interactivity: Interactivity::boxed(),
         transformation: None,
         path: None,
         external_path: None,
@@ -128,7 +128,8 @@ impl Element for Svg {
             global_id,
             inspector_id,
             bounds,
-            bounds.size,
+            // Scroll clamping adds the padding, and an SVG has no children to scroll.
+            Default::default(),
             window,
             cx,
             |_, _, hitbox, _, _| hitbox,

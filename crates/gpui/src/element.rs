@@ -483,14 +483,16 @@ impl<E: Element> Drawable<E> {
 
                 let node_id = window.next_frame.dispatch_tree.push_node();
                 let mirror_hitbox_start = window.next_frame.hitboxes.len();
-                let mut prepaint = self.element.prepaint(
-                    global_id.as_ref(),
-                    inspector_id.as_ref(),
-                    bounds,
-                    &mut request_layout,
-                    window,
-                    cx,
-                );
+                let mut prepaint = window.with_prepaint_layout(layout_id, |window| {
+                    self.element.prepaint(
+                        global_id.as_ref(),
+                        inspector_id.as_ref(),
+                        bounds,
+                        &mut request_layout,
+                        window,
+                        cx,
+                    )
+                });
                 window.next_frame.dispatch_tree.pop_node();
 
                 let a11y_node_index = if let Some((a11y_node_id, initial_rect)) = pushed_a11y_node {
@@ -689,6 +691,66 @@ where
         cx: &mut App,
     ) -> Size<Pixels> {
         Drawable::layout_as_root(self, available_space, window, cx)
+    }
+}
+
+/// Out-of-line element data lives in the frame arena during draws and on the
+/// heap when constructed outside a draw.
+pub(crate) enum ElementBox<T: ?Sized> {
+    Arena(ArenaBox<T>),
+    Heap(Box<T>),
+}
+
+impl<T: 'static> ElementBox<T> {
+    /// The initializer runs with the arena borrowed, so it must not build other elements.
+    #[inline]
+    pub(crate) fn new_with(init: impl FnOnce() -> T) -> Self {
+        if !crate::window::draw_in_progress() {
+            return Self::Heap(Box::new(init()));
+        }
+        with_element_arena(|arena| {
+            if arena.fits_in_chunk::<T>() {
+                Self::Arena(arena.alloc(init))
+            } else {
+                Self::Heap(Box::new(init()))
+            }
+        })
+    }
+}
+
+/// Coerce the concrete value to a trait object after allocating it. The two
+/// arms use different unsizing operations (`ArenaBox::map` vs `Box` coercion).
+macro_rules! element_box {
+    ($value:expr, $target:ty) => {{
+        use $crate::element::ElementBox;
+        let value = $value;
+        match ElementBox::new_with(|| value) {
+            ElementBox::Arena(value) => ElementBox::Arena(value.map::<$target>(|value| value)),
+            ElementBox::Heap(value) => ElementBox::Heap(value),
+        }
+    }};
+}
+pub(crate) use element_box;
+
+impl<T: ?Sized> std::ops::Deref for ElementBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        match self {
+            Self::Arena(value) => value,
+            Self::Heap(value) => value,
+        }
+    }
+}
+
+impl<T: ?Sized> std::ops::DerefMut for ElementBox<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        match self {
+            Self::Arena(value) => value,
+            Self::Heap(value) => value,
+        }
     }
 }
 
@@ -907,6 +969,19 @@ fn prepare_inspector_id(
     window.build_inspector_element_id(path)
 }
 
+/// Converts logical bounds to device-pixel accessibility edges, rounding each edge.
+/// Some accessibility bridges truncate node bounds to whole pixels, so an edge a hair
+/// under a device pixel would otherwise land one pixel short.
+pub(crate) fn a11y_device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
+    let edge = |value: f32| crate::util::round_to_device_pixel(value, scale) as f64;
+    accesskit::Rect {
+        x0: edge(bounds.origin.x.0),
+        y0: edge(bounds.origin.y.0),
+        x1: edge(bounds.origin.x.0 + bounds.size.width.0),
+        y1: edge(bounds.origin.y.0 + bounds.size.height.0),
+    }
+}
+
 #[cfg(test)]
 mod global_element_id_tests {
     use super::*;
@@ -1034,5 +1109,91 @@ mod global_element_id_tests {
             cached.as_nanos() as f64 / n as f64,
             build.as_nanos() as f64 / n as f64,
         );
+    }
+}
+
+#[cfg(test)]
+mod a11y_rect_tests {
+    use super::*;
+    use crate::{
+        Context, InteractiveElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, div, point, px, size,
+    };
+
+    #[test]
+    fn edge_a_hair_under_a_device_pixel_rounds_to_it() {
+        let scale = 2.625_f32;
+        // The nearest f32 to 1038 / 2.625 multiplies back to exactly 1038; one step down does not.
+        let x = f32::from_bits((1038.0_f32 / scale).to_bits() - 1);
+        assert!(
+            x * scale < 1038.0,
+            "the test value must multiply to below 1038 in f32"
+        );
+
+        let rect = a11y_device_rect(
+            Bounds {
+                origin: point(px(x), px(0.)),
+                size: size(px(10.), px(10.)),
+            },
+            scale,
+        );
+        assert_eq!(rect.x0, 1038.0);
+    }
+
+    #[test]
+    fn ordinary_bounds_scale_to_device_pixels() {
+        let rect = a11y_device_rect(
+            Bounds {
+                origin: point(px(10.), px(20.)),
+                size: size(px(100.), px(50.)),
+            },
+            2.,
+        );
+        assert_eq!((rect.x0, rect.y0, rect.x1, rect.y1), (20., 40., 220., 140.));
+    }
+
+    /// A button placed and sized at `logical`. When `logical` times the scale lands a hair
+    /// under a device pixel in f32, the left, right and bottom edges do too.
+    struct HairUnderEdges {
+        logical: f32,
+    }
+
+    impl Render for HairUnderEdges {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("edge")
+                    .role(accesskit::Role::Button)
+                    .ml(px(self.logical))
+                    .w(px(self.logical))
+                    .h(px(self.logical)),
+            )
+        }
+    }
+
+    #[crate::test]
+    fn a11y_node_edges_round_to_device_pixels(cx: &mut TestAppContext) {
+        // 786 / 2.625 is one of the device pixels whose nearest f32 multiplies back below it.
+        let logical = 786.0_f32 / 2.625;
+        let (_, cx) = cx.add_window_view(|_, _| HairUnderEdges { logical });
+        cx.simulate_scale_factor_change(2.625);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let update = window.a11y.last_tree_update().unwrap();
+            let (_, node) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Button)
+                .unwrap();
+            let rect = node.bounds().unwrap();
+            // Left edge 786, right edge 2 * 786, top 0, bottom 786, in device pixels.
+            assert_eq!(
+                (rect.x0, rect.y0, rect.x1, rect.y1),
+                (786., 0., 1572., 786.)
+            );
+        });
     }
 }
