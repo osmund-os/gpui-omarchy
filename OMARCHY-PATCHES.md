@@ -124,6 +124,7 @@ Ported on this branch in the slim build commit that follows the import:
   features. Default features keep every service. With
   `default-features = false` and `wayland`, `x11`, `font-kit`, `multithreaded`
   on `gpui_platform`, the tree has no `zbus` 6, `ashpd`, `oo7` or `notify-rust`.
+  Since Wave 3B-2, `notifications` also enables `ashpd` and no code uses `notify-rust`.
   Without `xdg-portal`, file pickers return an error, idle sleep prevention is
   unavailable, sleep, wake and power profile events are not reported, and URIs
   open through the desktop launchers only.
@@ -167,7 +168,7 @@ is built and tested; the earlier three do not build on their own.
 | 16 | Main-loop ownership and test teardown | Ported | `52e507e4` |
 | 17 | Keyboard input before a keymap | Ported | `e55f33e4` |
 | 18 | Unicode line breaking and wrapped bidi | Ported; the fork's UAX 14 wrapping replaces the 0.3.0 wrap pass, and wrap boundaries name logical glyphs | `dfff369c` |
-| 19 | Backdrop blur in paint order | PARKED: no consumer call site; the 0.3.0 opaque quad prepass needs a split pass design | none |
+| 19 | Backdrop blur in paint order | Written anew in Wave 3B-2, see below: a dual filter in place of the fork's blur. A frame that shows a blur is drawn without the opaque quad prepass, which Linux builds only have in tests | Wave 3B-2 commit |
 | 20 | Per-frame GPU completion feedback | Ported | renderer commit, `52e507e4` |
 | 21 | Keyboard drags and native drag images | Ported | `e55f33e4` |
 | 22 | Live locale text epochs | Ported | `dfff369c` |
@@ -192,7 +193,7 @@ is built and tested; the earlier three do not build on their own.
 | 41 | Linux async runtime dependencies | Ported | slim build commit |
 | 42 | Wayland IME preedit | Ported onto the 0.3.0 UTF-16 conversion | `e55f33e4` |
 | 43 | CI entity leak detection | Build switch upstream; CI export kept | `e55f33e4` |
-| 44 | Backdrop blur input guards | PARKED with row 19 | none |
+| 44 | Backdrop blur input guards | Ported with row 19: `paint_backdrop_blur` ignores a radius that is not positive and finite and caps it at 256 device pixels, and `Scene` drops what is out of range | Wave 3B-2 commit |
 | 45 | Slim optional features | Linux part ported; optional `schemars` and `std::io::pipe` not ported | slim build commit |
 | 46 | Draw buffer reuse | Ported on top of upstream per-frame instance buffer, scene sort, dedicated oversized atlas textures and `TabStopMap` capacity: one shared instance bind group across primitive kinds, reused instance staging buffer with single per-frame storage upload, unchanged uniform skip, reused path scratch vectors, and pass state caching | `4565cefa`, `270e5e88` |
 | 47 | Text shaping cache | Ported | `dfff369c` |
@@ -256,9 +257,9 @@ Renderer memory and per-frame work, from the A/B comparison with the 0.3.9 fork:
   fails fall back to `queue.write_texture`.
 
 The public items of the 0.3.9 fork were compared by name and signature with this
-port. Apart from the parked blur items (`Styled::backdrop_blur`,
-`Window::paint_backdrop_blur`, `BackdropBlur` and its radius clamp), every item
-the fork added is present with the same signature. Upstream 0.3.0 signature
+port. The blur items (`Styled::backdrop_blur`, `Window::paint_backdrop_blur` and
+`BackdropBlur`) came back with Wave 3B-2, and `BackdropBlur` has other fields than in
+the fork. Every other item the fork added is present with the same signature. Upstream 0.3.0 signature
 changes the fork did not make, such as `Keystroke::parse(&'static str)`, the
 async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has them.
 
@@ -904,3 +905,105 @@ it are gone. A context that replaces a lost device starts with none.
 - Comparing frames takes CPU time for each primitive: 0.06 ms for 5,000 glyphs where one
   highlight changed, and 0.22 ms where every glyph moved. Packing 5,000 glyphs takes
   about 0.04 ms.
+
+## Wave 3B-2 notification thread and backdrop blur
+
+Two changes: Linux notifications can be replaced and dismissed, and an element can blur
+what is behind it. `Cargo.lock` and the dependency trees stay the same.
+
+### One notification thread
+
+`crates/gpui_platform_linux/src/linux/system_notifications` used to start a thread and
+open a D-Bus connection for every notification, and each thread waited until its
+notification was gone. `dismiss` did nothing. Now one thread with one connection serves
+them all:
+
+- The first notification starts the thread, `gpui-notify`. Until then there is neither a
+  thread nor a connection, and `dismiss` starts nothing.
+- The thread remembers which id the server gave to each tag. A tag that is shown again
+  passes that id as `replaces_id`, and `dismiss` passes it to `CloseNotification`.
+- It forgets a notification when `NotificationClosed` arrives, when it is dismissed, when
+  the server leaves the bus, and when 128 newer ones are known. An id only counts together
+  with the unique bus name of its server, since a restarted server gives out the same
+  numbers. A call with an id goes to that name, so it never reaches another server. If the
+  server is gone, a notification is shown again as a new one, and a dismissal is dropped.
+- The key of a button has the number of the notification in it. A late click on a
+  notification that was replaced is never taken for a button of the new one.
+- The `desktop-entry` hint is the identifier from `App::set_app_identity`, without
+  `.desktop`. The `activation-token` hint is the token the app was started with, until a
+  window has used it. Both are left out if there is none.
+- The app never waits for the bus. Up to 64 commands wait in a channel. If the server is
+  stuck and the channel is full, further ones are dropped with a warning.
+- A command may take 10 seconds, with all that it needs: to connect, to subscribe, to send,
+  and to get the answer. After that the connection is closed, since a part of a message may
+  have been sent. The next notification makes a new one, as it does after the bus was lost.
+  What was shown over the old connection can't be replaced or dismissed any more. Without a
+  bus, each notification logs a warning.
+- The thread opens the Unix socket of the bus itself and never blocks in `connect`. While the
+  queue of the bus is full, it tries again every 20 ms until the command is out of time. The
+  `connect` of `zbus` blocks a thread of a pool, which would stay there with its socket.
+- When the platform is dropped, the thread has 1 second to finish what it was sent. Then it
+  ends, whatever the bus does. Nothing joins it, so quitting never waits for a bus.
+- The connection has one stream for everything that arrives, and asks for signals with
+  `AddMatch` itself. The `MessageStream::for_match_rule` of `zbus` 5.19 leaves a task to the
+  connection when it is dropped. Without an executor thread nothing runs that task, and it
+  would keep the socket open.
+
+It uses the `zbus` that `ashpd` brings. `notify-rust` opens a connection for each
+notification and panics if a connection breaks at the wrong time. Nothing uses it any
+more. It is still listed for the `notifications` feature, so that `Cargo.lock` stays as it
+is, and can go with the next change of dependencies.
+
+### Backdrop blur
+
+`Styled::backdrop_blur(radius)` blurs everything painted before the element within its
+rounded bounds, like `backdrop-filter: blur()` in CSS. `Window::paint_backdrop_blur` does
+it for custom painting. What is painted later, such as the background, border, and content
+of the element, stays sharp on top. The radius is the standard deviation, and at most
+256 device pixels.
+
+`BackdropBlur` is a primitive of the scene:
+
+- It is ordered after everything it can read, and so is what overlaps it later. Batches are
+  not merged across it.
+- `BackdropBlurKernel` turns the radius into 1 to 8 levels and a distance between samples.
+  Its `reach` says how far away content can be and still matter.
+
+`src/wgpu_renderer/backdrop_blur.rs` draws it with a dual filter. The area around the blur,
+clamped to the window, is halved in size once for each level with 13 samples a pixel, and
+doubled as often with 9. The largest difference from a true Gaussian at a sharp edge is
+0.034 of its height, at a radius of 12.7. This was measured for radii from 1.5 to 24 pixels
+in steps of 0.1, and not for larger ones.
+
+- A pass cannot read what it draws into. A frame that shows a blur is therefore drawn into
+  a texture that is copied to the window at the end. Each blur ends the pass, filters, and
+  begins another one.
+- The result replaces what is behind it within the corners and the content mask. It
+  replaces alpha too, so a translucent window stays right.
+- The levels are textures with sides of a power of two. All blurs of a frame share them.
+  What a blur looks like does not depend on their size.
+- Nothing exists before the first blur: no pipeline, texture, buffer, or shader module. The
+  first frame without a visible blur lets go of the textures, and so do every trim of
+  Wave 3A and a new window size. The pipelines stay, shared by all windows of the device.
+- The shader is compiled to SPIR-V in `build.rs` like the others. OpenGL gets the WGSL.
+- The opaque quad prepass is only compiled for tests on Linux. A frame that shows a blur is
+  drawn without it, because the depth target does not outlive a pass.
+
+Partial damage follows blurs. If something changes within reach of an unchanged blur that
+is drawn after it, the part of the blur that shows the change is damaged as well, and so on
+for a blur over that one. This covers new atlas uploads too. A change that is out of reach,
+or in front of the blur, does not damage it. The changes are followed once through the frame
+in drawing order, as at most 8 rectangles, so each blur takes the same small time however
+much changed and however many blurs there are. A blur that is not drawn takes none.
+
+### Known limits
+
+- Each blur adds 2 render passes for each of its levels, so at most 16: up to 15 that filter
+  and one that continues the frame. A frame with any blur also ends with one full copy. That
+  makes 1 pass without a blur, 18 with one of the largest radius, and 34 with two. This was
+  not measured on a hardware GPU.
+- The blur sees only this window. What is behind a window is up to the compositor, see
+  `WindowBackgroundAppearance::Blurred`.
+- Only the wgpu renderer draws it. Others leave the content sharp.
+- An element's own shadow is painted after its blur, so it is not blurred.
+- Whether a notification server uses the hints is up to the server.

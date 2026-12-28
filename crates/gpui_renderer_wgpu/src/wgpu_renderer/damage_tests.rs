@@ -2,9 +2,10 @@
 
 use super::tests::{device_size, solid_quad};
 use super::*;
+use crate::damage::BLUR_STEPS;
 use crate::test_allocator::{Allocated, allocated_by};
 use gpui::{
-    AtlasKey, AtlasTile, ContentMask, Corners, Edges, Hsla, ImageId, PathBuilder,
+    AtlasKey, AtlasTile, BackdropBlur, ContentMask, Corners, Edges, Hsla, ImageId, PathBuilder,
     PlatformAtlas as _, PlatformHeadlessRenderer as _, Point, PolychromeSprite, Quad,
     RenderGlyphParams, RenderImageParams, Shadow, SpriteAnimationId, TransformationMatrix,
     Underline, hsla, point, px, radians,
@@ -66,7 +67,35 @@ fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
     solid_quad(x, y, width, height, gpui::red()).bounds
 }
 
+/// A panel that blurs what is behind it.
+#[derive(Clone, Copy)]
+struct Panel {
+    bounds: (f32, f32, f32, f32),
+    radius: f32,
+    corners: f32,
+    clip_width: f32,
+    opacity: f32,
+}
+
+impl Panel {
+    const fn new(x: f32, y: f32, width: f32, height: f32, radius: f32) -> Self {
+        Self {
+            bounds: (x, y, width, height),
+            radius,
+            corners: 9.,
+            clip_width: 1000.,
+            opacity: 1.,
+        }
+    }
+}
+
+/// The color on top of a panel.
+fn tint() -> Hsla {
+    hsla(0.6, 0.5, 0.7, 0.2)
+}
+
 /// What a small window shows: rows of text, a card with a shadow, an image, an icon and a curve.
+/// Blurred panels are on top of those, and a label is on top of the panels.
 #[derive(Clone)]
 struct Ui {
     scale: f32,
@@ -84,6 +113,8 @@ struct Ui {
     image: Option<AtlasTile>,
     icon_angle: f32,
     curve: f32,
+    panels: [Option<Panel>; 2],
+    label: Option<u32>,
 }
 
 impl Default for Ui {
@@ -104,6 +135,8 @@ impl Default for Ui {
             image: None,
             icon_angle: 0.,
             curve: 20.,
+            panels: [None; 2],
+            label: None,
         }
     }
 }
@@ -208,6 +241,38 @@ impl Ui {
             },
             hsla(0.8, 0.6, 0.5, 0.8).into(),
         ));
+        for panel in self.panels.iter().flatten() {
+            let (x, y, width, height) = panel.bounds;
+            let bounds = at(x, y, width, height);
+            let mask = at(x, y, panel.clip_width, height);
+            let corner_radii = Corners::all(ScaledPixels(panel.corners * scale));
+            scene.insert_primitive(BackdropBlur {
+                order: 0,
+                radius: ScaledPixels(panel.radius * scale),
+                bounds,
+                corner_radii,
+                content_mask: ContentMask { bounds: mask },
+                opacity: panel.opacity,
+                pad: 0,
+            });
+            scene.insert_primitive(Quad {
+                corner_radii,
+                content_mask: ContentMask { bounds: mask },
+                ..quad(bounds, tint())
+            });
+        }
+        if let Some(label) = self.label {
+            let tile = mono_glyph(atlas, label);
+            scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                tile,
+                bounds: at(100., 70., 8., 11.),
+                content_mask: ContentMask { bounds: window },
+                color: gpui::white(),
+                transformation: TransformationMatrix::unit(),
+            });
+        }
         scene.finish();
         scene
     }
@@ -405,6 +470,121 @@ fn every_changed_pixel_is_reported() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Panels that cover a part of the text and of the card, where the second one also reads what the
+/// first one shows.
+const PANELS: [Option<Panel>; 2] = [
+    Some(Panel::new(60., 30., 90., 60., 4.)),
+    Some(Panel::new(140., 60., 90., 80., 7.)),
+];
+
+#[test]
+fn what_a_blur_shows_of_a_change_is_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let base = Ui {
+        panels: PANELS,
+        label: Some(8),
+        ..Ui::default()
+    };
+    screen.present(&base)?;
+    let same = screen.present(&base)?;
+    assert_eq!((same.changed, same.reported, same.rects), (0, 1, 1));
+
+    type Change = fn(&mut Ui);
+    let changes: [(&str, Change); 17] = [
+        ("caret behind a panel", |ui| ui.caret = false),
+        ("text beside a panel", |ui| ui.words[1] = 3),
+        ("hover behind both", |ui| ui.hovered_row = Some(3)),
+        ("underline", |ui| ui.underlined = Some(true)),
+        ("card moved below a panel", |ui| ui.card = (190., 90.)),
+        ("card moved away", |ui| ui.card = (240., 180.)),
+        ("shadow color", |ui| {
+            ui.shadow_color = hsla(0.9, 0.9, 0.5, 0.8)
+        }),
+        ("turned icon", |ui| ui.icon_angle = 0.7),
+        ("label on top", |ui| ui.label = Some(9)),
+        ("no label", |ui| ui.label = None),
+        ("first panel gone", |ui| ui.panels[0] = None),
+        ("second panel gone", |ui| ui.panels[1] = None),
+        ("panels swapped", |ui| ui.panels.swap(0, 1)),
+        ("radius", |ui| ui.panels[0].as_mut().unwrap().radius = 5.),
+        ("corners", |ui| ui.panels[1].as_mut().unwrap().corners = 25.),
+        ("clip", |ui| ui.panels[1].as_mut().unwrap().clip_width = 40.),
+        ("moved panel", |ui| {
+            let panel = ui.panels[0].as_mut().unwrap();
+            (panel.bounds.0, panel.opacity) = (57., 0.5);
+        }),
+    ];
+    for (name, change) in changes {
+        let mut ui = base.clone();
+        change(&mut ui);
+        for (direction, ui) in [("to", &ui), ("back from", &base)] {
+            let coverage = screen.present(ui)?;
+            println!("{direction} {name}: {coverage:?}");
+            assert!(coverage.changed > 0, "{name} shows");
+            assert!(!coverage.everything, "{name} is only a part of the window");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_out_of_reach_of_a_blur_leaves_it_alone() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let base = Ui {
+        panels: [Some(Panel::new(200., 120., 90., 80., 3.)), None],
+        ..Ui::default()
+    };
+    screen.present(&base)?;
+    let caret = screen.present(&Ui {
+        caret: false,
+        ..base.clone()
+    })?;
+    assert_eq!((caret.reported, caret.rects), (4 * 15, 1));
+    // What is painted on top of a blur isn't blurred either.
+    let panels = [Some(Panel::new(60., 30., 90., 80., 3.)), None];
+    let base = Ui { panels, ..base };
+    screen.present(&base)?;
+    let label = screen.present(&Ui {
+        label: Some(8),
+        ..base
+    })?;
+    assert_eq!((label.reported, label.rects), (10 * 13, 1));
+    Ok(())
+}
+
+#[test]
+fn an_upload_behind_a_blur_is_reported() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let atlas = screen.atlas.clone();
+    image_tile(&atlas, 3);
+    let first = image_tile(&atlas, 1);
+    let ui = Ui {
+        image: Some(first),
+        panels: [
+            // The image is beside the first panel, and only the first one shows any of it.
+            Some(Panel::new(240., 5., 38., 40., 3.)),
+            Some(Panel::new(190., 5., 48., 40., 3.)),
+        ],
+        ..Ui::default()
+    };
+    screen.present(&ui)?;
+    atlas.remove(&image_key(1));
+    let second = image_tile(&atlas, 2);
+    assert_eq!(second.bounds, first.bounds, "the atlas reuses the place");
+    let replaced = screen.present(&Ui {
+        image: Some(AtlasTile {
+            tile_id: first.tile_id,
+            ..second
+        }),
+        ..ui
+    })?;
+    assert!(
+        replaced.changed > 16 * 16 && !replaced.everything,
+        "{replaced:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn small_changes_are_reported_tightly() -> anyhow::Result<()> {
     let mut screen = Screen::new()?;
@@ -588,6 +768,20 @@ fn only_vulkan_presents_in_parts() -> anyhow::Result<()> {
 
 #[test]
 fn random_changes_and_failed_presents_are_reported() -> anyhow::Result<()> {
+    present_random_changes(Ui::default(), 14)
+}
+
+#[test]
+fn random_changes_around_blurs_are_reported() -> anyhow::Result<()> {
+    let base = Ui {
+        panels: PANELS,
+        ..Ui::default()
+    };
+    present_random_changes(base, 20)
+}
+
+/// Presents frames that each make a few of the first `kinds` changes below.
+fn present_random_changes(mut ui: Ui, kinds: u32) -> anyhow::Result<()> {
     let mut screen = Screen::new()?;
     let atlas = screen.atlas.clone();
     let images = [
@@ -603,12 +797,11 @@ fn random_changes_and_failed_presents_are_reported() -> anyhow::Result<()> {
             .wrapping_add(1_442_695_040_888_963_407);
         (state >> 33) as u32 % limit
     };
-    let mut ui = Ui::default();
     let (mut changed, mut partial) = (0, 0);
     const FRAMES: usize = 400;
     for _ in 0..FRAMES {
         for _ in 0..random(3) {
-            match random(14) {
+            match random(kinds) {
                 0 => ui.caret = !ui.caret,
                 1 => ui.hovered_row = Some(random(9) as usize).filter(|row| *row < 8),
                 2 => ui.words[random(8) as usize] = random(12),
@@ -630,7 +823,22 @@ fn random_changes_and_failed_presents_are_reported() -> anyhow::Result<()> {
                 10 => ui.card_below_text = !ui.card_below_text,
                 11 => ui.image = images[random(3) as usize],
                 12 => ui.icon_angle = random(700) as f32 / 100.,
-                _ => ui.curve = random(80) as f32,
+                13 => ui.curve = random(80) as f32,
+                14 => ui.label = Some(random(20)).filter(|label| *label > 3),
+                15 => ui.panels.swap(0, 1),
+                kind => {
+                    let index = random(2) as usize;
+                    let panel = ui.panels[index].get_or_insert(PANELS[index].unwrap());
+                    match kind {
+                        16 => {
+                            panel.bounds.0 = random(1400) as f32 / 4. - 40.;
+                            panel.bounds.1 = random(1000) as f32 / 4. - 30.;
+                        }
+                        17 => panel.radius = random(40) as f32 / 4. + 0.25,
+                        18 => panel.corners = random(30) as f32,
+                        _ => ui.panels[index] = None,
+                    }
+                }
             }
         }
         let scene = ui.scene(&atlas);
@@ -646,8 +854,16 @@ fn random_changes_and_failed_presents_are_reported() -> anyhow::Result<()> {
 
 #[test]
 fn a_steady_frame_is_compared_without_allocating() -> anyhow::Result<()> {
+    compare_without_allocating([None; 2])?;
+    compare_without_allocating(PANELS)
+}
+
+fn compare_without_allocating(panels: [Option<Panel>; 2]) -> anyhow::Result<()> {
     let mut screen = Screen::new()?;
-    let base = Ui::default();
+    let base = Ui {
+        panels,
+        ..Ui::default()
+    };
     let base_scene = base.scene(&screen.atlas);
     let hover = Ui {
         caret: false,
@@ -772,6 +988,128 @@ fn many_uploads_are_each_looked_at_once() -> anyhow::Result<()> {
         assert_eq!(record(false).0, 2 * TEXTURES);
     });
     assert_eq!(allocated, Allocated::default());
+    Ok(())
+}
+
+#[test]
+fn blurs_over_each_other_do_not_multiply_what_was_uploaded() -> anyhow::Result<()> {
+    let atlas = WgpuAtlas::from_context(&WgpuContext::new_noop()?);
+    let mut damage = DamageTracker::new(true, None);
+    let mut scene = uploaded_images(&atlas, 1)?;
+    for index in 0..18 {
+        let radius = ScaledPixels(2.);
+        scene.insert_primitive(BackdropBlur {
+            order: 0,
+            radius,
+            bounds: bounds(index as f32, 0., 30., 30.),
+            corner_radii: Corners::default(),
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., SIZE.0 as f32, SIZE.1 as f32),
+            },
+            opacity: 1.,
+            pad: 0,
+        });
+    }
+    scene.finish();
+    let size = device_size(SIZE.0, SIZE.1);
+    damage.record(&scene, size, &atlas);
+    damage.presented();
+    let allocated = allocated_by(|| damage.record(&scene, size, &atlas));
+    assert!(!damage.rects().is_empty());
+    assert!(allocated.bytes < 4096, "{allocated:?}");
+    Ok(())
+}
+
+/// How often a blur is compared with an area to find the damage of a frame that draws `blurs`
+/// panels over 4096 images. They are uploaded again, and if `moved` they also moved.
+fn blur_steps(blurs: usize, opacity: f32, moved: bool) -> anyhow::Result<usize> {
+    let atlas = WgpuAtlas::from_context(&WgpuContext::new_noop()?);
+    let size = device_size(SIZE.0, SIZE.1);
+    let mut damage = DamageTracker::new(true, None);
+    let mut steps = 0;
+    for frame in 0..2 {
+        let mut scene = uploaded_images(&atlas, 4096)?;
+        if moved && frame == 1 {
+            for sprite in &mut scene.polychrome_sprites {
+                sprite.bounds.origin.x.0 += 1.;
+            }
+        }
+        for _ in 0..blurs {
+            scene.insert_primitive(BackdropBlur {
+                order: 0,
+                radius: ScaledPixels(2.),
+                bounds: bounds(0., 0., 30., 30.),
+                corner_radii: Corners::default(),
+                content_mask: ContentMask {
+                    bounds: bounds(0., 0., SIZE.0 as f32, SIZE.1 as f32),
+                },
+                opacity,
+                pad: 0,
+            });
+        }
+        scene.finish();
+        BLUR_STEPS.set(0);
+        damage.record(&scene, size, &atlas);
+        steps = BLUR_STEPS.get();
+        damage.presented();
+    }
+    println!("{blurs} blurs, opacity {opacity}, moved {moved}: {steps} steps");
+    Ok(steps)
+}
+
+#[test]
+fn the_work_for_blurs_grows_with_their_number_only() -> anyhow::Result<()> {
+    let mut counted = Vec::new();
+    for moved in [false, true] {
+        counted.push((0, blur_steps(128, 0., moved)?));
+        for blurs in [0, 1, 128, 256] {
+            counted.push((blurs, blur_steps(blurs, 1., moved)?));
+        }
+    }
+    for (blurs, steps) in counted {
+        assert!(steps <= 8 * blurs, "{blurs} blurs took {steps} steps");
+        assert!(steps >= blurs, "each one is looked at");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_blur_that_is_not_drawn_is_no_damage() -> anyhow::Result<()> {
+    let mut screen = Screen::new()?;
+    let with_panel = |panel: Option<Panel>, caret: bool| Ui {
+        panels: [panel, None],
+        caret,
+        ..Ui::default()
+    };
+    let shown = Panel::new(60., 20., 90., 60., 4.);
+    let transparent = Panel {
+        opacity: 0.,
+        ..shown
+    };
+    let outside = Panel {
+        bounds: (-200., 20., 90., 60.),
+        ..shown
+    };
+    let blurs_only = |ui: &Ui, screen: &Screen| {
+        let mut scene = ui.scene(&screen.atlas);
+        // The tint on top of a panel would be damage of its own.
+        scene.quads.retain(|quad| quad.background != tint().into());
+        scene
+    };
+    let size = device_size(SIZE.0, SIZE.1);
+    for hidden in [transparent, outside] {
+        let scene = blurs_only(&with_panel(None, true), &screen);
+        screen.draw(&scene, size, true)?;
+        let scene = blurs_only(&with_panel(Some(hidden), true), &screen);
+        let comes = screen.draw(&scene, size, true)?;
+        assert_eq!((comes.changed, comes.reported), (0, 1));
+        // The caret is behind it.
+        let scene = blurs_only(&with_panel(Some(hidden), false), &screen);
+        assert_eq!(screen.draw(&scene, size, true)?.reported, 4 * 15);
+        let scene = blurs_only(&with_panel(Some(shown), false), &screen);
+        let appears = screen.draw(&scene, size, true)?;
+        assert!(appears.changed > 0 && !appears.everything, "{appears:?}");
+    }
     Ok(())
 }
 
