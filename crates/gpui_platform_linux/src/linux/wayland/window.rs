@@ -142,6 +142,7 @@ pub struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
+    title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
@@ -723,12 +724,16 @@ impl WaylandWindowState {
                 surface.set_buffer_scale(initial_scale as i32);
             }
         }
+        let title = surface_state
+            .toplevel()
+            .and(options.titlebar)
+            .and_then(|titlebar| titlebar.title);
         // Send title, app_id, decoration mode and the initial empty commit before the renderer is
         // created and the application builds its root view, so the compositor computes and delivers
         // xdg_surface.configure in parallel with both, with all pre-map window metadata committed
         // atomically in one shot.
         let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
+            if let Some(title) = &title {
                 xdg_state.toplevel.set_title(title.to_string());
             }
 
@@ -760,6 +765,7 @@ impl WaylandWindowState {
             parent,
             children: FxHashMap::default(),
             surface,
+            title: title.unwrap_or_default().to_string(),
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
@@ -1758,6 +1764,7 @@ mod deferred_frame_tests {
                 parent: None,
                 children: FxHashMap::default(),
                 surface: wl_surface::WlSurface::inert(backend.clone()),
+                title: String::new(),
                 app_id: None,
                 appearance: WindowAppearance::Light,
                 kde_blur: None,
@@ -1948,7 +1955,7 @@ mod deferred_frame_tests {
                 gpui_window.set_frame_time(platform.frame_time());
                 gpui::DispatchEventResult {
                     propagate: !gpui_window.simulate_input(input),
-                    default_prevented: false,
+                    ..Default::default()
                 }
             }
         }));
@@ -2747,7 +2754,7 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
-    fn request_redraw(&self) {
+    pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
     }
@@ -2796,7 +2803,7 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
-                    let got_unmaximized = state.maximized && !configure.maximized;
+                    let was_maximized = state.maximized;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
@@ -2805,11 +2812,11 @@ impl WaylandWindowStatePtr {
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     if !configure.fullscreen && !configure.maximized {
-                        configure.size = if got_unmaximized {
-                            Some(state.window_bounds.size)
-                        } else {
+                        // Fall back to the saved outer size only when the compositor gave no
+                        // complete geometry.
+                        configure.size =
                             compute_outer_size(state.inset(), configure.size, state.tiling)
-                        };
+                                .or_else(|| was_maximized.then_some(state.window_bounds.size));
                     }
                     if configure.maximized || configure.fullscreen {
                         state.resize_throttle.pending = None;
@@ -3318,21 +3325,26 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn handle_input(&self, input: PlatformInput) {
-        self.handle_input_with_timestamp(input, None);
+    pub fn handle_input(&self, input: PlatformInput) -> gpui::DispatchEventResult {
+        self.handle_input_with_timestamp(input, None)
     }
 
-    pub fn handle_input_with_timestamp(&self, input: PlatformInput, timestamp_ms: Option<u32>) {
+    pub fn handle_input_with_timestamp(
+        &self,
+        input: PlatformInput,
+        timestamp_ms: Option<u32>,
+    ) -> gpui::DispatchEventResult {
         self.restart_failed_present(RetryWake::Demand);
+        let mut result = gpui::DispatchEventResult::default();
         if self.is_blocked() {
-            return;
+            return result;
         }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
-            let result = fun(input.clone(), timestamp_ms);
+            result = fun(input.clone(), timestamp_ms);
             self.callbacks.borrow_mut().input = Some(fun);
             if !result.propagate {
-                return;
+                return result;
             }
         }
         if let PlatformInput::KeyDown(event) = input
@@ -3346,6 +3358,7 @@ impl WaylandWindowStatePtr {
                 self.state.borrow_mut().input_handler = Some(input_handler);
             }
         }
+        result
     }
 
     pub fn set_focused(&self, focus: bool) {
@@ -3654,7 +3667,27 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn request_attention(&self) {}
+    fn request_attention(&self) {
+        let state = self.borrow();
+        if state.active {
+            return;
+        }
+        // A token asked for with no press's serial, as `activate` does when there was
+        // none: KWin and Mutter then mark the window as demanding attention instead of
+        // giving it focus. A serial from a recent press could let it take focus away from
+        // where the user is typing.
+        if let Some(activation) = &state.globals.activation {
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Window(state.surface.id()),
+            );
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(app_id);
+            }
+            token.set_surface(&state.surface);
+            token.commit();
+        }
+    }
 
     fn is_active(&self) -> bool {
         self.borrow().active
@@ -3668,9 +3701,15 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+            title.clone_into(&mut state.title);
         }
     }
 

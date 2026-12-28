@@ -407,6 +407,9 @@ impl Interactivity {
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
+                        && window
+                            .platform_drag_id
+                            .is_none_or(|id| cx.active_drag_id() == Some(id))
                         && let Some(drag) = &cx.active_drag
                         && drag.value.as_ref().type_id() == TypeId::of::<T>()
                     {
@@ -3018,10 +3021,10 @@ impl Interactivity {
                         let drag_state_type = drag.value.as_ref().type_id();
                         for (drop_state_type, listener) in &drop_listeners {
                             if *drop_state_type == drag_state_type {
-                                let drag = cx
-                                    .active_drag
-                                    .take()
-                                    .expect("checked for type drag state type above");
+                                // A listener may have replaced the drag that this release drops.
+                                let Some(drag) = window.take_released_drag(cx) else {
+                                    break;
+                                };
 
                                 let mut can_drop = true;
                                 if let Some(predicate) = &can_drop_predicate {
@@ -3106,7 +3109,7 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
-                            cx.active_drag = Some(AnyDrag {
+                            cx.begin_drag(AnyDrag {
                                 view: drag,
                                 value: listener.value,
                                 cursor_offset,
@@ -3595,7 +3598,7 @@ impl Interactivity {
         }
 
         if let Some(hitbox) = hitbox {
-            if let Some(drag) = cx.active_drag.take() {
+            cx.with_active_drag(|drag, cx| {
                 let mut can_drop = true;
                 if let Some(can_drop_predicate) = self
                     .drag_drop
@@ -3625,8 +3628,7 @@ impl Interactivity {
                 }
 
                 style.mouse_cursor = drag.cursor_style;
-                cx.active_drag = Some(drag);
-            }
+            });
         }
 
         if let Some(element_state) = element_state {

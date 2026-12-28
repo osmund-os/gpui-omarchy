@@ -2,10 +2,21 @@ use super::*;
 use gpui::{ClipboardItem, Empty, MimePayload, MimeRepresentation, SelectionIntent, px};
 use std::cell::Cell;
 
-#[derive(Clone)]
 struct Offer {
     id: u32,
     requests: Rc<RefCell<Vec<&'static str>>>,
+    clones: Rc<Cell<usize>>,
+}
+
+impl Clone for Offer {
+    fn clone(&self) -> Self {
+        self.clones.set(self.clones.get() + 1);
+        Self {
+            id: self.id,
+            requests: self.requests.clone(),
+            clones: self.clones.clone(),
+        }
+    }
 }
 
 impl NativeOffer for Offer {
@@ -31,6 +42,8 @@ struct Target {
     inputs: Rc<RefCell<Vec<FileDropEvent>>>,
     trace: Rc<RefCell<Vec<&'static str>>>,
     on_input: Rc<RefCell<Option<Box<dyn FnMut()>>>>,
+    /// Whether the app still has the files that are dropped.
+    has_files: Rc<Cell<bool>>,
 }
 
 #[derive(Clone)]
@@ -56,9 +69,11 @@ impl DropHost for Host {
     fn handle(window: &Target) -> AnyWindowHandle {
         window.handle
     }
-    fn input(window: &Target, event: FileDropEvent) {
+    fn input(window: &Target, event: FileDropEvent) -> bool {
+        let submitted = matches!(event, FileDropEvent::Submit { .. });
         window.trace.borrow_mut().push(match &event {
             FileDropEvent::Entered { .. } => "enter",
+            FileDropEvent::OwnDragEntered { .. } => "own-enter",
             FileDropEvent::Pending { .. } => "pending",
             FileDropEvent::Submit { .. } => "submit",
             FileDropEvent::Exited => "exit",
@@ -69,6 +84,7 @@ impl DropHost for Host {
         if let Some(mut callback) = callback {
             callback();
         }
+        submitted && window.has_files.get()
     }
 }
 
@@ -88,6 +104,7 @@ impl Fixture {
             inputs: Rc::default(),
             trace: Rc::default(),
             on_input: Rc::default(),
+            has_files: Rc::new(Cell::new(true)),
         };
         let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
         let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
@@ -116,6 +133,7 @@ impl Fixture {
         let offer = Offer {
             id: 17,
             requests: Rc::default(),
+            clones: Rc::default(),
         };
         let mime = if files {
             transfer::URI_LIST
@@ -255,6 +273,15 @@ fn motion_alone_republishes_arbitrary_mime_and_local_modifiers(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn a_motion_does_not_copy_the_offer(cx: &mut gpui::TestAppContext) {
+    let f = Fixture::new(cx, true);
+    let before = f.offer.clones.get();
+    motion(&f.host, Point::new(px(12.), px(34.)));
+    assert_eq!(f.events.borrow().len(), 2, "the motion was delivered");
+    assert_eq!(f.offer.clones.get(), before);
+}
+
+#[gpui::test]
 fn stale_offer_and_unknown_action_do_not_submit_or_finish(cx: &mut gpui::TestAppContext) {
     let f = Fixture::new(cx, true);
     action(
@@ -285,6 +312,7 @@ fn refresh_callback_can_replace_generation_without_stale_pending_or_submit(
         let offer = Offer {
             id: 29,
             requests: Rc::default(),
+            clones: Rc::default(),
         };
         let target = f.target.clone();
         f.host.common.borrow_mut().callbacks.native_drop = Some(Box::new(move |_| {
@@ -435,4 +463,43 @@ fn reentrant_enter_cannot_submit_a_superseded_generation(cx: &mut gpui::TestAppC
             .any(|e| matches!(e, FileDropEvent::Submit { .. }))
     );
     assert!(f.offer.requests.borrow().is_empty());
+}
+
+#[gpui::test]
+fn a_drop_that_the_app_declines_is_not_finished(cx: &mut gpui::TestAppContext) {
+    // A native callback that took the drop answers for it.
+    for (callback, answer) in [(false, "refuse"), (true, "finish")] {
+        let f = Fixture::new(cx, true);
+        if !callback {
+            f.host.common.borrow_mut().callbacks.native_drop = None;
+        }
+        f.target.has_files.set(false);
+        f.drop();
+        assert_eq!(f.target.trace.borrow().last(), Some(&"submit"));
+        assert_eq!(&*f.offer.requests.borrow(), &[answer]);
+        assert!(f.host.drag.borrow().offer.is_none());
+    }
+}
+
+#[gpui::test]
+fn the_apps_own_drag_enters_as_its_own_even_when_it_was_dropped_first(
+    cx: &mut gpui::TestAppContext,
+) {
+    for own in [true, false] {
+        let f = Fixture::new(cx, true);
+        f.target.trace.borrow_mut().clear();
+        let mut drag = f.host.drag.borrow_mut();
+        // The drop came while the data was still being read.
+        drag.entered = false;
+        drag.own = own;
+        drag.drop_pending();
+        drop(drag);
+        dispatch(&f.host);
+        let enter = if own { "own-enter" } else { "enter" };
+        assert_eq!(
+            &*f.target.trace.borrow(),
+            &["native-hover", enter, "native-drop", "submit"]
+        );
+        assert!(!f.host.drag.borrow().own, "the next offer starts afresh");
+    }
 }

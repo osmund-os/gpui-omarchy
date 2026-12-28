@@ -189,8 +189,10 @@ impl super::drag_events::DropHost for WaylandClientStatePtr {
         window.handle()
     }
 
-    fn input(window: &Self::Window, event: FileDropEvent) {
-        window.handle_input(PlatformInput::FileDrop(event));
+    fn input(window: &Self::Window, event: FileDropEvent) -> bool {
+        window
+            .handle_input(PlatformInput::FileDrop(event))
+            .file_drop_accepted
     }
 }
 
@@ -534,6 +536,7 @@ pub(crate) fn drag_serial(
 
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
+    token: super::drag::DragToken,
     icon: Option<DragIcon>,
     window: WaylandWindowStatePtr,
     source_id: u64,
@@ -560,6 +563,22 @@ pub(crate) struct KeyRepeat {
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+}
+
+impl KeyRepeat {
+    /// Makes a pressed key the repeating one and returns the id its timer must match.
+    ///
+    /// A key the keymap doesn't repeat returns `None` and leaves the repeat of another held key
+    /// alone, as the X server does.
+    fn press(&mut self, keycode: xkb::Keycode, repeats: bool) -> Option<u64> {
+        if !repeats {
+            return None;
+        }
+        self.current_id += 1;
+        self.current_keycode = Some(keycode);
+        // The compositor sends a rate of zero to disable repeat.
+        (self.characters_per_second > 0).then_some(self.current_id)
+    }
 }
 
 pub(crate) enum PendingActivation {
@@ -824,7 +843,7 @@ impl WaylandClientStatePtr {
         let pending_drag_end = state.pending_drag_end.clone();
         drop(state);
         dispatch_drag_ended(&loop_handle, pending_drag_end, move |input| {
-            drag.window.handle_input(input)
+            drag.window.handle_input(input);
         });
         true
     }
@@ -934,6 +953,8 @@ impl WaylandClientStatePtr {
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
         }
+        let token = super::drag::DragToken::new();
+        source.offer(token.mime());
         let mut offered = Vec::new();
         if source.version() >= 3 {
             let mut supported = DndAction::empty();
@@ -988,6 +1009,7 @@ impl WaylandClientStatePtr {
         state.drag.native_started();
         state.external_drag = Some(ExternalDrag {
             source,
+            token,
             icon,
             window,
             source_id,
@@ -1515,6 +1537,17 @@ impl WaylandConnection {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
                             client.cursor.set_size(size);
+                        }
+                    }
+                    XDPEvent::TextRenderingMode(mode) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let client = client.borrow();
+                            let text_system = client.common.borrow().text_system.clone();
+                            if text_system.set_system_rendering_mode(mode) {
+                                for window in client.windows.values() {
+                                    window.request_redraw();
+                                }
+                            }
                         }
                     }
                     XDPEvent::TextScaleFactor(scale) => {
@@ -2776,6 +2809,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
                         let mut prefer_character_input = prefers_character_input(keymap_state);
+                        let repeats = keymap_state.get_keymap().key_repeats(keycode);
                         state.load_pending_compose_table();
                         if composes(state.modifiers)
                             && let Some(mut compose) = state.compose_state.take()
@@ -2849,12 +2883,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             prefer_character_input,
                         });
 
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-
+                        let Some(id) = state.repeat.press(keycode, repeats) else {
+                            drop(state);
+                            focused_window.handle_input(input);
+                            return;
+                        };
                         let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
+                        let repeat_interval = Duration::from_secs(1) / rate;
                         state
                             .loop_handle
                             .insert_source(Timer::from_duration(state.repeat.delay), {
@@ -2874,7 +2909,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         && state.repeat.current_keycode.is_some()
                                         && state.keyboard_focused_window.is_some();
 
-                                    if !is_repeating || rate == 0 {
+                                    if !is_repeating {
                                         return TimeoutAction::Drop;
                                     }
 
@@ -3545,6 +3580,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(offer) = state.drag.resume(generation, offer) else {
                     return;
                 };
+                let own = state
+                    .external_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.token.names(&offer));
                 let selection = super::drag::accept_offer_with_actions(
                     &offer.inner,
                     serial,
@@ -3568,6 +3607,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 ) else {
                     return;
                 };
+                state.drag.own = own;
                 let generation = request.generation;
                 let task = state
                     .common
@@ -3728,6 +3768,7 @@ impl Dispatch<wl_data_source::WlDataSource, SourceData> for WaylandClientStatePt
                     gpui::NativeDragPhase::Dropped | gpui::NativeDragPhase::Finished
                 ) {
                     let drag = state.external_drag.as_mut().unwrap();
+                    drag.token.dropped = true;
                     drag.action = super::drag::performed_action(drag.action, &drag.offered);
                 }
                 let drag = state.external_drag.as_ref().unwrap();
@@ -4000,6 +4041,40 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn only_keys_the_keymap_repeats_start_a_repeat() {
+        let keymap = us_keymap();
+        let key = |name| keymap.key_by_name(name).expect("key in the us keymap");
+        let (letter, caps_lock) = (key("AC01"), key("CAPS"));
+        let mut repeat = KeyRepeat {
+            characters_per_second: 25,
+            delay: Duration::from_millis(500),
+            current_id: 0,
+            current_keycode: None,
+        };
+        assert_eq!(repeat.press(caps_lock, keymap.key_repeats(caps_lock)), None);
+        assert_eq!(repeat.current_keycode, None);
+
+        let first = repeat.press(letter, keymap.key_repeats(letter));
+        assert!(first.is_some());
+        assert_eq!(repeat.current_keycode, Some(letter));
+        // The letter is still held, so its timer goes on.
+        assert_eq!(repeat.press(caps_lock, keymap.key_repeats(caps_lock)), None);
+        assert_eq!(Some(repeat.current_id), first);
+        assert_eq!(repeat.current_keycode, Some(letter));
+    }
+
+    #[test]
+    fn a_repeat_rate_of_zero_starts_no_repeat() {
+        let mut repeat = KeyRepeat {
+            characters_per_second: 0,
+            delay: Duration::from_millis(500),
+            current_id: 0,
+            current_keycode: None,
+        };
+        assert_eq!(repeat.press(xkb::Keycode::new(38), true), None);
     }
 
     // A compositor sends a compiled keymap, so compile one and reload its text as the client does.
@@ -4361,7 +4436,7 @@ mod drag_origin_tests {
         .unwrap();
         let mut native = native;
         native.simulate_input(super::PlatformInput::FileDrop(
-            super::FileDropEvent::Entered {
+            super::FileDropEvent::OwnDragEntered {
                 position: gpui::point(gpui::px(10.), gpui::px(10.)),
                 paths: gpui::ExternalPaths(
                     [std::path::PathBuf::from("/tmp/replacement-drag")]

@@ -454,3 +454,129 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   `fail_next_credentials_read`, and `fail_next_credentials_delete` each queue
   one failure that leaves the store unchanged. `reset_credentials` clears the
   store and the queued failures.
+
+## Wave 1C Linux X11, Wayland, and GPU diagnostics
+
+### X11 pointer and input method
+
+- [#1007](https://github.com/zed-industries/gpui/pull/1007) by Riccardo Bartoli reads XInput2 pointer positions as 16.16
+  fixed point: one pixel is 65,536 units, not 65,535.
+- [#836](https://github.com/zed-industries/gpui/pull/836) by BlueCannonBall keeps scroll valuators as 64-bit integers, so
+  small wheel movements survive a large cumulative position.
+- [#944](https://github.com/zed-industries/gpui/pull/944) by hiro-torii ignores an empty XIM preedit when the field has no
+  marked text. The fork has no shared `ImeInput` for X11, so
+  `apply_xim_preedit` holds the rule. Compose and dead keys are unchanged.
+
+### X11 drag and drop
+
+- [#533](https://github.com/zed-industries/gpui/pull/533) by Lukas Wirth prefers `text/uri-list` over plain text, for types
+  listed in `XdndEnter` and in `XdndTypeList`.
+- [#947](https://github.com/zed-industries/gpui/pull/947) by zzwong uses the position that the source sent, not the pointer
+  position at the time the message is handled.
+- Fork: `x11/dnd.rs` holds the state of the drag over a window and builds the
+  replies to its source. `XdndStatus` and `XdndFinished` now say whether the
+  drop is taken. A drag is rejected, with no action, when it offers no readable
+  type, when its source cannot convert the data, when the data holds no `file:`
+  URL, or when a modal child blocks the window. An accepted drop is always a
+  copy, because dropped files are only read. While the data is still on its way
+  the status accepts, and a second status takes that back if the read finds no
+  file. A drop that arrives before its data waits for it, and `XdndFinished`
+  follows the delivery.
+- Fork: the data is requested once per drag, through a requestor window that
+  lives as long as the read. A late answer to an earlier drag, a failure
+  included, goes to a window that is gone. A failure may leave out its target,
+  as Qt does, but it must name the right requestor and selection. Data must
+  have the requested type (or a text encoding, for a text type) and is read
+  whole, up to 64 MiB. Data sent in parts (`INCR`) is refused. A source that
+  does not answer in 2 seconds is refused.
+- Fork: a drag ends once, whoever ends it. If the source had dropped and the
+  window closes, or a new drag arrives, or the data does not come, the source
+  gets a negative `XdndFinished`. The app forgets the files even when a modal
+  child blocks the window, so they cannot join the next drop.
+- Fork: `App` records the window that dragged files entered. When that
+  window closes, GPUI forgets the files before the close observers run, so
+  they cannot reach a window that opens later. Closing another window leaves
+  the drag alone. This applies on every platform.
+- Fork: a draw takes the active drag out of `App` while it runs `can_drop`, the
+  drag-over styles and the drag's view. `App::with_active_drag` puts it back
+  only if it is still the active drag: that code neither stopped it, closed
+  its window, started another one, nor gave another one to the platform.
+- Fork: every drag has an ID that is never used again, and a drag that the
+  platform takes keeps its ID there. A drag that starts in the app replaces the
+  platform's one, whose drop, exit, end and closed source window then leave the
+  new drag alone. A payload goes out only with the drag that it was made for,
+  and a mouse up drops or ends only the drag that was active when it began, even
+  while a draw has that drag out of its slot.
+- Fork: a drag that comes back is known by its offer, not by its window or its
+  paths. On Wayland the source offers one more type, `pid/drag/` and a random
+  number. `DragToken` compares it when an offer enters, until the drag is
+  dropped, and `DataOffer` keeps it out of the types that the app sees. A match
+  arrives as `FileDropEvent::OwnDragEntered`, which restores the drag in its
+  source window. Any other offer there arrives as `Entered`, suspends the old
+  drag, and brings its own files. If a draw has the old drag out of its slot,
+  that drag cannot be suspended and ends instead. Older versions skip `pid/`
+  types. `DataOffer` keeps the token as a number, read only from the exact type,
+  and a motion does not copy the offer.
+- Fork: `App::admit_file_drop` decides once per platform drag event whether the
+  drag may act in the window. While a drag that began in the app is active it
+  may not: no mouse event is made from the event, no payload or view is
+  created, and the new drag's payload callback stays unused. A drag that a
+  listener starts during a platform move is not moved or promoted by that move.
+  A move or a drop needs an active drag that the platform owns, so an offer that
+  was declined stays without effect after the app's own drag ends.
+- Fork: `DispatchEventResult::file_drop_accepted` says whether a drop released
+  the platform's drag, whether or not a listener wanted it. X11 sends it in
+  `XdndFinished`. Wayland refuses the offer without it, unless an
+  `App::on_native_drop` callback took the drop.
+- `App::on_native_drop` still decides drops on Wayland only.
+
+### X11 windows
+
+- [#302](https://github.com/zed-industries/gpui/pull/302) by zzwong converts `window_min_size` to device pixels.
+- [#532](https://github.com/zed-industries/gpui/pull/532) by Lukas Wirth keeps a minimized window's maximized state.
+- [#710](https://github.com/zed-industries/gpui/pull/710) by Lukas Wirth opens a window at the requested X position, without
+  the 2-pixel offset.
+- [#714](https://github.com/zed-industries/gpui/pull/714) by itsfuad reports a window as hidden when the window manager sets
+  `_NET_WM_STATE_HIDDEN`. The fork parks its refresh timer on hidden windows,
+  and the tick that follows showing the window repaints what was exposed
+  meanwhile.
+- [#785](https://github.com/zed-industries/gpui/pull/785) by Lukas Wirth implements `Window::set_input_region` through the
+  SHAPE extension.
+
+### Wayland windows and keyboard
+
+- [#508](https://github.com/zed-industries/gpui/pull/508) by Lemmy takes the compositor's size when a window leaves the
+  maximized state. The saved size is used only when the compositor sends none.
+- [#307](https://github.com/zed-industries/gpui/pull/307) by sanford implements `Window::request_attention` through
+  xdg-activation, with no input serial and with the app ID if the window has
+  one. An active window asks for nothing. The compositor decides what the
+  request does: it may mark the window, focus it, or ignore it.
+- Fork: a pressed key repeats only if the keymap says that it repeats. A key
+  that does not repeat leaves the repeat of another held key alone. A repeat
+  rate of zero starts no timer.
+
+### Both backends
+
+- [#776](https://github.com/zed-industries/gpui/pull/776) by Lukas Wirth returns the title of a window from
+  `Window::window_title` on X11, on Wayland, in headless windows, and in tests.
+- [#575](https://github.com/zed-industries/gpui/pull/575) by V follows the desktop's `font-antialiasing` and
+  `font-rgba-order` settings for text in `TextRenderingMode::PlatformDefault`.
+  It needs the `xdg-portal` feature; without it such text stays subpixel. The
+  fork shares the setting with every text epoch made from the platform's text
+  system, and X11 wakes the parked refresh timer to repaint. An application
+  that sets its own rendering mode sees no change.
+
+### GPU
+
+- [#919](https://github.com/zed-industries/gpui/pull/919) by Oliver Valiente names the reason each GPU adapter was rejected in
+  the error of a window that cannot open. The fork tries Vulkan before GL, so
+  the error also keeps the last failure of each backend. The order of attempts
+  is unchanged.
+- [#703](https://github.com/zed-industries/gpui/pull/703) by Lukas Wirth takes the texture size limit of the new device after
+  a device loss.
+
+### Not ported
+
+- [#914](https://github.com/zed-industries/gpui/pull/914) by zzwong is already covered. The fork records each Wayland drag
+  position while the dropped data is still being read, and
+  `pending_read_retains_latest_motion` tests it.
