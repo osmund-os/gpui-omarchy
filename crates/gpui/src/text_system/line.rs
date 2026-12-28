@@ -141,6 +141,7 @@ impl ShapedLine {
             &mut Window,
         ),
     ) -> Result<()> {
+        let record = window.record_text(&self.text, self.layout.font_size);
         paint_line(
             origin,
             &self.layout,
@@ -150,6 +151,7 @@ impl ShapedLine {
             align_width,
             &self.decoration_runs,
             &[],
+            record,
             window,
             &mut paint_underline,
         )
@@ -406,6 +408,7 @@ impl LineLayout {
             align_width,
             decoration_runs,
             &[],
+            None, // Its string isn't known.
             window,
             &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
@@ -475,6 +478,7 @@ impl WrappedLine {
             None => self.layout.wrap_width,
         };
 
+        let record = window.record_text(&self.text, self.layout.font_size());
         self.paint_rows(
             origin,
             line_height,
@@ -490,6 +494,7 @@ impl WrappedLine {
                     align_width,
                     decorations,
                     boundaries,
+                    record,
                     window,
                     &mut |_, origin, width, style, window| {
                         window.paint_underline(origin, width, style)
@@ -631,6 +636,8 @@ impl<'a> DecorationCursor<'a> {
     }
 }
 
+/// `record` is what [`Window::record_text`] returned for the line, or `None` if its string isn't
+/// known.
 fn paint_line(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -640,6 +647,7 @@ fn paint_line(
     align_width: Option<Pixels>,
     decoration_runs: &[DecorationRun],
     wrap_boundaries: &[WrapBoundary],
+    record: Option<usize>,
     window: &mut Window,
     paint_underline: &mut dyn FnMut(
         Range<usize>,
@@ -681,10 +689,9 @@ fn paint_line(
         let mut first_glyph_x = origin.x;
         // Each visual line moves as one unit in a mirrored window, with its decorations.
         let line = |origin, width| Bounds::new(origin, size(width, line_height));
-        let mut unit = window.enter_text_unit(
-            line(glyph_origin, line_width(layout, text, px(0.), wraps.peek())),
-            true,
-        );
+        let row = line(glyph_origin, line_width(layout, text, px(0.), wraps.peek()));
+        let mut unit = window.enter_text_unit(row, true);
+        window.record_text_row(record, row);
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -748,13 +755,12 @@ fn paint_line(
                     anchor_x = glyph_origin.x;
                     anchor_position = glyph.position.x;
                     window.exit_text_unit(unit);
-                    unit = window.enter_text_unit(
-                        line(
-                            glyph_origin,
-                            line_width(layout, text, glyph.position.x, wraps.peek()),
-                        ),
-                        true,
+                    let row = line(
+                        glyph_origin,
+                        line_width(layout, text, glyph.position.x, wraps.peek()),
                     );
+                    unit = window.enter_text_unit(row, true);
+                    window.record_text_row(record, row);
                 }
 
                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
@@ -1698,6 +1704,7 @@ mod tests {
                     Some(px(16.)),
                     &wrapped.decoration_runs,
                     &wrapped.wrap_boundaries,
+                    None,
                     window,
                     &mut |range, origin, width, style, window| {
                         strokes.push((range, origin, width, *style));

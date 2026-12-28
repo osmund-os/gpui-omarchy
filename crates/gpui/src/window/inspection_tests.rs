@@ -1,8 +1,8 @@
 use crate::{
     App, AppContext as _, Bounds, Context, Entity, FrameCacheStats, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, Role, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px, red,
-    size,
+    StyleRefinement, Styled as _, TestAppContext, TextAlign, VisualTestContext, Window, div, point,
+    px, red, size,
 };
 
 struct Leaf(&'static str);
@@ -224,4 +224,206 @@ fn view_names_are_kept_only_for_the_tree_drawn_last(cx: &mut TestAppContext) {
             "nothing is added without a tree"
         );
     }
+}
+
+/// Text that wraps in a window that may be mirrored.
+struct Label;
+
+impl Render for Label {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            div()
+                .w(px(60.))
+                .h(px(100.))
+                .overflow_hidden()
+                .child("aa bbbb cc"),
+        )
+    }
+}
+
+fn painted_texts(cx: &mut VisualTestContext) -> Vec<crate::PaintedText> {
+    cx.update(|window, _| window.rendered_texts().to_vec())
+}
+
+#[crate::test]
+fn painted_text_is_recorded_only_for_inspection(cx: &mut TestAppContext) {
+    let (_, cx) = cx.add_window_view(|_, _| Label);
+    draw(cx, |window, _| window.refresh());
+    assert!(painted_texts(cx).is_empty());
+
+    draw(cx, |window, _| window.set_a11y_inspected(true));
+    let texts = painted_texts(cx);
+    let [text] = texts.as_slice() else {
+        panic!("one text was painted, not {texts:?}");
+    };
+    assert_eq!(text.text, "aa bbbb cc");
+    assert!(text.rows.len() > 1, "{text:?}");
+    for rows in text.rows.windows(2) {
+        assert_eq!(rows[1].top(), rows[0].bottom());
+    }
+    assert!(
+        text.rows
+            .iter()
+            .all(|row| row.left() == px(0.) && row.size.width <= px(60.))
+    );
+    assert_eq!(
+        text.clip,
+        Bounds::new(point(px(0.), px(0.)), size(px(60.), px(100.)))
+    );
+
+    draw(cx, |window, _| window.set_a11y_inspected(false));
+    assert!(painted_texts(cx).is_empty());
+}
+
+/// A line with its string and a bare layout, which has none.
+struct Lines {
+    bare_first: bool,
+}
+
+impl Render for Lines {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let bare_first = self.bare_first;
+        crate::canvas(
+            |_, _, _| (),
+            move |_, (), window, cx| {
+                let style = window.text_style();
+                let text_system = window.text_system().clone();
+                let label =
+                    text_system.shape_line("Label".into(), px(10.), &[style.to_run(5)], None);
+                let bare = text_system.layout_line("Layout", px(30.), &[style.to_run(6)], None);
+                for is_bare in [bare_first, !bare_first] {
+                    if is_bare {
+                        let origin = point(px(50.), px(60.));
+                        bare.paint(origin, px(40.), TextAlign::Left, None, &[], window, cx)
+                    } else {
+                        let origin = point(px(5.), px(6.));
+                        label.paint(origin, px(20.), TextAlign::Left, None, window, cx)
+                    }
+                    .expect("the line can be painted");
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[crate::test]
+fn a_layout_without_its_string_changes_no_other_text(cx: &mut TestAppContext) {
+    for bare_first in [true, false] {
+        let (_, cx) = cx.add_window_view(|_, _| Lines { bare_first });
+        draw(cx, |window, _| window.set_a11y_inspected(true));
+        let texts = painted_texts(cx);
+        let [label] = texts.as_slice() else {
+            panic!("one text has a string, not {texts:?}");
+        };
+        assert_eq!((label.text.as_ref(), label.font_size), ("Label", px(10.)));
+        let [row] = label.rows.as_slice() else {
+            panic!("the label has one row, bare first: {bare_first}, {label:?}");
+        };
+        assert_eq!(row.origin, point(px(5.), px(6.)));
+        assert_eq!(row.size.height, px(20.));
+    }
+}
+
+#[crate::test]
+fn painted_text_is_where_a_mirrored_window_paints_it(cx: &mut TestAppContext) {
+    let (_, cx) = cx.add_window_view(|_, _| Label);
+    draw(cx, |window, _| window.set_a11y_inspected(true));
+    let plain = painted_texts(cx).remove(0);
+    draw(cx, |window, _| window.set_layout_mirrored(true));
+    let mirrored = painted_texts(cx).remove(0);
+
+    let width = cx.update(|window, _| window.viewport_size().width);
+    let reflect = |bounds: Bounds<Pixels>| {
+        Bounds::new(point(width - bounds.right(), bounds.top()), bounds.size)
+    };
+    assert_eq!(mirrored.clip, reflect(plain.clip));
+    assert_eq!(mirrored.rows.len(), plain.rows.len());
+    for (mirrored, plain) in mirrored.rows.iter().zip(&plain.rows) {
+        let expected = reflect(*plain);
+        assert_eq!(mirrored.size, expected.size);
+        assert_eq!(mirrored.top(), expected.top());
+        // A mirrored window moves each row to a whole device pixel.
+        assert!(
+            (mirrored.left() - expected.left()).abs() <= px(0.5),
+            "{mirrored:?}, not {expected:?}"
+        );
+    }
+}
+
+#[crate::test]
+fn an_accessibility_action_reaches_its_node(cx: &mut TestAppContext) {
+    struct Counter(usize);
+    impl Render for Counter {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("count")
+                .role(Role::Button)
+                .aria_label("Count")
+                .size(px(30.))
+                .on_click(cx.listener(|this, _, _, _| this.0 += 1))
+        }
+    }
+
+    let (counter, cx) = cx.add_window_view(|_, _| Counter(0));
+    draw(cx, |window, _| window.set_a11y_inspected(true));
+    let node = cx.update(|window, _| {
+        let update = window.last_a11y_update().expect("the tree was built");
+        let button = update
+            .tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button);
+        button.expect("the tree has the button").0
+    });
+    for (target_node, count) in [(node, 1), (accesskit::NodeId(node.0 ^ 1), 1), (node, 2)] {
+        draw(cx, |window, cx| {
+            window.perform_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node,
+                    data: None,
+                },
+                cx,
+            );
+        });
+        assert_eq!(cx.read_entity(&counter, |counter, _| counter.0), count);
+    }
+}
+
+#[crate::test]
+fn each_frame_has_its_own_id(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx);
+    let first = cx.update(|window, _| window.rendered_frame_id());
+    draw(cx, |_, _| {});
+    assert_eq!(cx.update(|window, _| window.rendered_frame_id()), first);
+    draw(cx, |window, _| window.refresh());
+    assert!(cx.update(|window, _| window.rendered_frame_id()) > first);
+}
+
+#[crate::test]
+fn primitives_without_a_finite_place_are_recorded(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx);
+    let paint = |cx: &mut VisualTestContext, x: f32| {
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(50.), px(50.)),
+            move |_, _| {
+                crate::canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        let bounds = Bounds::new(point(px(x), px(0.)), size(px(5.), px(5.)));
+                        window.paint_quad(crate::fill(bounds, red()));
+                        assert_eq!(
+                            window.next_frame.scene.non_finite_bounds().len(),
+                            usize::from(!x.is_finite())
+                        );
+                    },
+                )
+            },
+        );
+    };
+    paint(cx, 1.);
+    paint(cx, f32::NAN);
 }
