@@ -5,8 +5,9 @@ use std::{hint::black_box, thread, time::Duration};
 use crate::common::{Fixture, even_text, host};
 use anyhow::Result;
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Scene,
-    StyleRefinement, Styled as _, Window, div, px, rgb, size,
+    AnyWindowHandle, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _,
+    Render, Scene, StyleRefinement, Styled as _, Window, WindowVisibility, canvas, div, fill, px,
+    rgb, size,
 };
 use gpui_devtools::{
     AllocScope, FrameStep, FrameTape, HeadlessBackend, Host, StepBudget, TapeFull, count_allocs,
@@ -27,23 +28,45 @@ struct List {
     rows: [Entity<Row>; 3],
     /// Runs whenever the list renders.
     work: fn(),
+    /// How many quads it paints besides its rows.
+    quads: usize,
 }
 
 impl Render for List {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         (self.work)();
         let style = StyleRefinement::default().w(px(90.)).h(px(20.));
+        let quads = self.quads;
+        let spike = (quads > 0).then(|| {
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    for index in 0..quads {
+                        let bounds = Bounds::from_corners(
+                            gpui::point(px((index % 100) as f32), px(0.)),
+                            gpui::point(px((index % 100) as f32 + 1.), px(1.)),
+                        );
+                        window.paint_quad(fill(bounds, rgb(0x3355aa)));
+                    }
+                },
+            )
+        });
         div()
             .size_full()
+            .children(spike)
             .children(self.rows.clone().map(|row| row.cached(style.clone())))
     }
 }
 
-fn open(host: &mut Host) -> Result<(gpui::AnyWindowHandle, Entity<List>)> {
+fn open(host: &mut Host) -> Result<(AnyWindowHandle, Entity<List>)> {
     let mut list = None;
     let window = host.open(size(px(100.), px(100.)), |_, cx| {
         let rows = [0, 1, 2].map(|index| cx.new(|_| Row(index)));
-        let entity = cx.new(|_| List { rows, work: || () });
+        let entity = cx.new(|_| List {
+            rows,
+            work: || (),
+            quads: 0,
+        });
         list = Some(entity.clone());
         entity
     })?;
@@ -112,13 +135,8 @@ fn a_steady_frame_allocates_nothing_and_an_injected_allocation_is_found() -> Res
     Ok(())
 }
 
-/// GPUI itself allocates once whenever an update ends, so an idle window has a budget, not zero.
 #[test]
-fn an_idle_window_stays_within_its_budget() -> Result<()> {
-    const IDLE: StepBudget = StepBudget {
-        allocs: 1,
-        alloc_bytes: 24,
-    };
+fn an_idle_window_allocates_nothing() -> Result<()> {
     let mut host = host(even_text(), HeadlessBackend::Noop);
     let (window, _list) = open(&mut host)?;
     let mut tape = FrameTape::with_capacity(20);
@@ -126,7 +144,7 @@ fn an_idle_window_stays_within_its_budget() -> Result<()> {
         host.record(window, &mut tape, |_, _| {})?;
     }
     assert!(tape.steps().iter().all(|step| !step.drew));
-    tape.assert_steady(2, IDLE);
+    tape.assert_zero_alloc(2);
 
     tape.rewind();
     while !tape.is_full() {
@@ -137,9 +155,21 @@ fn an_idle_window_stays_within_its_budget() -> Result<()> {
             }
         })?;
     }
-    let message = tape.check_steady(2, IDLE).expect_err("a step allocated");
-    assert!(message.contains("step 7 made 2 allocations of 25 bytes"));
+    let message = tape
+        .check_steady(2, StepBudget::ZERO)
+        .expect_err("a step allocated");
+    assert!(message.contains("step 7 made 1 allocations of 1 bytes"));
     Ok(())
+}
+
+/// How many app updates `work` ends.
+fn count_updates(host: &mut Host, work: impl FnOnce(&mut Host) -> Result<()>) -> Result<usize> {
+    // The host ends some updates of its own after it read a count, as many each time.
+    let before = host.update(|cx| cx.effect_flushes())?;
+    let read = host.update(|cx| cx.effect_flushes())?;
+    work(host)?;
+    let after = host.update(|cx| cx.effect_flushes())?;
+    Ok(after - read - (read - before))
 }
 
 /// The end of an app update visits every window, so a step that ended one update for each window
@@ -153,21 +183,119 @@ fn an_idle_step_ends_as_many_updates_with_many_windows_as_with_one() -> Result<(
         for _ in 1..windows {
             open(&mut host)?;
         }
-        // The end of an update allocates once, which makes it countable from here.
-        let update = host.update(|cx| count_allocs(|| window.update(cx, |_, _, _| ())).1)?;
-        assert_eq!((update.allocs, update.bytes), (1, 24));
-
         let mut tape = FrameTape::with_capacity(2);
         // The first step makes room in the statistics of each window.
         host.record(window, &mut tape, |_, _| {})?;
-        let (recorded, all) = count_allocs(|| host.record(window, &mut tape, |_, _| {}));
-        recorded?;
+        let mut allocs = 0;
+        let updates = count_updates(&mut host, |host| {
+            let (recorded, all) = count_allocs(|| host.record(window, &mut tape, |_, _| {}));
+            allocs = all.allocs;
+            recorded
+        })?;
         assert!(!tape.steps()[1].drew);
-        counts.push((windows, all.allocs, all.bytes));
+        counts.push((windows, updates, allocs));
     }
-    println!("updates of an idle step as (windows, allocations, bytes): {counts:?}");
+    println!("updates of an idle step as (windows, updates, allocations): {counts:?}");
     // One reads the frame before the step, one is the step, and one reads the frame after it.
-    assert_eq!(counts, [(1, 3, 72), (8, 3, 72), (32, 3, 72)]);
+    assert_eq!(counts, [(1, 3, 0), (8, 3, 0), (32, 3, 0)]);
+    Ok(())
+}
+
+/// A window that drew 400 frames, one every half second, and what that cost.
+struct Minutes {
+    // Dropped before the host, which reports entities that outlive it.
+    list: Entity<List>,
+    host: Host,
+    window: AnyWindowHandle,
+    frames: FrameTape,
+    /// How often the timer that trims windows ran in between, and all that was allocated then.
+    wakes: usize,
+    allocs_between: u64,
+}
+
+fn draw_for_minutes(reclaims_memory: bool) -> Result<Minutes> {
+    let mut host = host(even_text(), HeadlessBackend::Noop);
+    host.update(|cx| cx.set_reclaims_memory(reclaims_memory))?;
+    // Tasks that are due run while the clock moves, so the app must not be in use then.
+    let executor = host.update(|cx| cx.background_executor().clone())?;
+    let (window, list) = open(&mut host)?;
+    let mut frames = FrameTape::with_capacity(400);
+    let (mut wakes, mut allocs_between) = (0, 0);
+    while !frames.is_full() {
+        host.record(window, &mut frames, |_, cx| {
+            list.update(cx, |_, cx| cx.notify())
+        })?;
+        // Never the 10 seconds after which a window counts as idle.
+        wakes += count_updates(&mut host, |_| {
+            let ((), allocated) =
+                count_allocs(|| executor.advance_clock(Duration::from_millis(500)));
+            allocs_between += allocated.allocs;
+            Ok(())
+        })?;
+    }
+    Ok(Minutes {
+        list,
+        host,
+        window,
+        frames,
+        wakes,
+        allocs_between,
+    })
+}
+
+/// Watching for a chance to give memory back adds no allocation to the frames of a window that
+/// keeps drawing. Its timer allocates between them, once in about 10 seconds, and still runs after
+/// minutes of that.
+#[test]
+fn a_window_that_draws_for_minutes_allocates_as_much_as_without_reclaim() -> Result<()> {
+    // The profiler keeps draw times in a list that grows until its 256th draw.
+    const WARMUP: usize = 300;
+    const SPIKE: usize = 5_000;
+    let without = draw_for_minutes(false)?;
+    let mut with = draw_for_minutes(true)?;
+    let costs = |minutes: &Minutes| {
+        let costs = minutes.frames.steps().iter().skip(WARMUP);
+        costs
+            .map(|step| (step.allocs, step.alloc_bytes))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(costs(&with), costs(&without));
+    assert!(with.frames.steps().iter().all(|step| step.drew));
+    println!(
+        "each frame: {:?}; between all frames: {} wakes and {} allocations, without reclaim {} and {}",
+        costs(&with)[0],
+        with.wakes,
+        with.allocs_between,
+        without.wakes,
+        without.allocs_between
+    );
+    assert_eq!(without.wakes, 0);
+    assert!((19..=21).contains(&with.wakes), "{}", with.wakes);
+
+    // The same timer still gives back what a later spike leaves behind.
+    let Minutes {
+        list, host, window, ..
+    } = &mut with;
+    let room = |host: &mut Host| {
+        host.update_window(*window, |window, _| {
+            window.rendered_scene().quads.capacity()
+        })
+    };
+    for quads in [SPIKE, SPIKE, 0] {
+        host.update(|cx| {
+            list.update(cx, |list, cx| {
+                list.quads = quads;
+                cx.notify();
+            })
+        })?;
+    }
+    assert!(room(host)? >= SPIKE);
+    host.set_visibility(*window, WindowVisibility::Hidden)?;
+    let executor = host.update(|cx| cx.background_executor().clone())?;
+    executor.advance_clock(Duration::from_millis(999));
+    assert!(room(host)? >= SPIKE);
+    executor.advance_clock(Duration::from_millis(1));
+    assert!(room(host)? < 100);
     Ok(())
 }
 
@@ -223,7 +351,7 @@ fn redrawing_cached_views_stays_within_its_budget() -> Result<()> {
     }
     let steps = tape.steps();
     assert!(steps.iter().all(|step| step.drew && step.cached_hits == 3));
-    // Mostly 13 allocations of 968 bytes, and more when a table grows.
+    // Mostly 11 allocations of 920 bytes, and more when a table grows.
     tape.assert_steady(
         5,
         StepBudget {

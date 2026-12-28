@@ -64,6 +64,7 @@ use crate::{
     WindowHandle, WindowId, WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
+    rest::{self, HeapTrim},
 };
 
 mod async_context;
@@ -73,6 +74,7 @@ mod context;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
+mod memory;
 #[cfg(any(test, feature = "test-support"))]
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
@@ -1034,6 +1036,12 @@ pub struct App {
     pub(crate) element_arena: Rc<RefCell<Arena>>,
     /// Per-App event arena.
     pub(crate) event_arena: Arena,
+    /// Whether windows give memory back while they rest; see [`crate::rest`].
+    pub(crate) reclaims_memory: bool,
+    trim_timer: memory::TrimTimer,
+    heap_trim: HeapTrim,
+    #[cfg(any(test, feature = "test-support"))]
+    effect_flushes: usize,
 
     // Drop globals last. We need to ensure all tasks owned by entities and
     // callbacks are marked cancelled at this point as this will also shutdown
@@ -1200,6 +1208,13 @@ impl App {
                 name: None,
                 element_arena: Rc::new(RefCell::new(Arena::new(1024 * 1024))),
                 event_arena: Arena::new(1024 * 1024),
+                reclaims_memory: rest::reclaim_enabled(
+                    std::env::var_os(rest::DISABLE_RECLAIM_VARIABLE).as_deref(),
+                ),
+                trim_timer: memory::TrimTimer::default(),
+                heap_trim: HeapTrim::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                effect_flushes: 0,
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
@@ -1303,6 +1318,7 @@ impl App {
                         cx.memory_warning_observers
                             .clone()
                             .retain(|callback| callback(cx));
+                        cx.reclaim_under_pressure();
                     });
                 }
             }
@@ -1745,6 +1761,19 @@ impl App {
         }
     }
 
+    /// How often an update has ended and run its effects, which visits every window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn effect_flushes(&self) -> usize {
+        self.effect_flushes
+    }
+
+    /// Turns the trims of idle, hidden, and pressured windows on or off, as
+    /// `GPUI_DISABLE_MEMORY_RECLAIM` does. Call it before the first window opens.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_reclaims_memory(&mut self, reclaims_memory: bool) {
+        self.reclaims_memory = reclaims_memory;
+    }
+
     /// Returns the window handles ordered by their appearance on screen, front to back.
     ///
     /// The first window in the returned list is the active/topmost window of the application.
@@ -2081,8 +2110,10 @@ impl App {
             }))
     }
 
-    /// Observes mobile memory-pressure warnings so applications can release
-    /// expendable caches. Dropping the subscription removes the observer.
+    /// Observes memory-pressure warnings so applications can release expendable caches. iOS,
+    /// Android and Linux send them, and Linux repeats one at most every 10 seconds while memory
+    /// stays low. Windows trim their own buffers a second later. Dropping the subscription removes
+    /// the observer.
     pub fn on_memory_warning(&self, mut callback: impl FnMut(&mut App) + 'static) -> Subscription {
         self.memory_warning_observers.insert(Box::new(move |cx| {
             callback(cx);
@@ -2469,6 +2500,10 @@ impl App {
     /// such as notifying observers, emitting events, etc. Effects can themselves
     /// cause effects, so we continue looping until all effects are processed.
     fn flush_effects(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.effect_flushes += 1;
+        }
         loop {
             self.release_dropped_entities();
             self.release_dropped_focus_handles();
