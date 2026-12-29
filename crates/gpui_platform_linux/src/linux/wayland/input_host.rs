@@ -21,7 +21,13 @@ impl TouchHost for WaylandClientStatePtr {
     }
 
     fn hover(&self, window: &Self::Window, hovered: bool) {
-        window.set_hovered(hovered);
+        window.set_hovered(if hovered {
+            gpui::PointerHoverChange::Entered(None)
+        } else if window.is_blocked() {
+            gpui::PointerHoverChange::Exited
+        } else {
+            gpui::PointerHoverChange::ExitPending
+        });
     }
 
     fn mark_hover_cleared(&self) {
@@ -57,6 +63,6 @@ impl TouchHost for WaylandClientStatePtr {
     }
 
     fn insert_text(&self, window: &Self::Window, text: String) {
-        window.handle_ime(ImeInput::InsertText(text));
+        window.handle_ime(ImeInput::CommitOnPointerPress(text));
     }
 }
