@@ -1,5 +1,8 @@
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+use crate::HeadlessBackend;
 #[cfg(not(target_family = "wasm"))]
 use crate::pipeline_cache::DiskPipelineCache;
+use crate::wgpu_renderer::SharedPipelines;
 #[cfg(not(target_family = "wasm"))]
 use crate::wgpu_renderer::configure_surface_checked;
 #[cfg(not(target_family = "wasm"))]
@@ -21,9 +24,7 @@ pub(crate) struct PrewarmedVulkanDevice {
     dual_source_blending: bool,
     color_texture_format: TextureFormat,
     errors: Arc<DeviceErrorState>,
-    pipeline_cache: Option<Arc<DiskPipelineCache>>,
-    storage_shader: Option<Arc<wgpu::ShaderModule>>,
-    prewarmed_pipelines: Option<crate::wgpu_renderer::PrewarmedPipelines>,
+    pipelines: Arc<SharedPipelines>,
     single_hardware_gpu: bool,
 }
 
@@ -53,12 +54,7 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
-    #[cfg(not(target_family = "wasm"))]
-    pipeline_cache: Option<Arc<DiskPipelineCache>>,
-    #[cfg(not(target_family = "wasm"))]
-    storage_shader: Option<Arc<wgpu::ShaderModule>>,
-    #[cfg(not(target_family = "wasm"))]
-    prewarmed_pipelines: Arc<Mutex<Option<crate::wgpu_renderer::PrewarmedPipelines>>>,
+    pipelines: Arc<SharedPipelines>,
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -102,7 +98,7 @@ impl DeviceErrorState {
         self.lost.store(true, Ordering::Relaxed);
     }
 
-    fn record(&self, error: String) {
+    pub(crate) fn record(&self, error: String) {
         let mut last_error = self.last_error.lock();
         last_error.0 = last_error.0.wrapping_add(1);
         last_error.1 = Some(error);
@@ -263,42 +259,67 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
-    pub(crate) fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    pub(crate) fn new_headless(
+        headless_backend: HeadlessBackend,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         // Creating a device takes tens of milliseconds, and benchmarks create a headless
-        // renderer for every window they open, so the process shares one device until it
-        // is lost. A static rather than a thread-local: the cached device is never dropped,
+        // renderer for every window they open, so the process shares one device for each backend
+        // until it is lost. A static rather than a thread-local: the cached device is never dropped,
         // because wgpu's queue reads its own thread-locals on drop and would panic if
         // dropped while a thread's thread-locals are being destroyed.
-        static HEADLESS: Mutex<Option<(WgpuContext, wgpu::TextureFormat)>> = Mutex::new(None);
+        static HEADLESS: Mutex<Vec<(HeadlessBackend, WgpuContext, wgpu::TextureFormat)>> =
+            Mutex::new(Vec::new());
         let mut headless = HEADLESS.lock();
-        if let Some((context, format)) = headless.as_ref()
-            && !context.device_lost()
+        if let Some((_, context, format)) = headless
+            .iter()
+            .find(|(backend, context, _)| *backend == headless_backend && !context.device_lost())
         {
             return Ok((context.clone(), *format));
         }
-        let created = Self::create_headless()?;
-        *headless = Some(created.clone());
-        Ok(created)
+        let (context, format) = Self::create_headless(headless_backend)?;
+        // Drop a lost device only once its adapter has a newer one. OpenGL devices of one adapter
+        // share a context, where the newest device's vertex array stays bound. Dropping that
+        // device unbinds it, and the draws of the others then fail without an error.
+        headless.retain(|(_, old, _)| !old.device_lost() || old.adapter != context.adapter);
+        headless.push((headless_backend, context.clone(), format));
+        Ok((context, format))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = Self::instance(None);
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    fn create_headless(
+        headless_backend: HeadlessBackend,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        anyhow::ensure!(
+            headless_backend != HeadlessBackend::Noop,
+            "the noop headless backend has no renderer"
+        );
+        // Shared by every backend and never dropped: the Vulkan loader can crash a thread that
+        // creates a device while another one destroys an instance. The adapters are shared too,
+        // even with the device that replaces a lost one: each enumeration gives the instance's one
+        // EGL context a lock of its own, and threads that hold different locks fail with
+        // `BadAccess`.
+        static INSTANCE: std::sync::OnceLock<(wgpu::Instance, Vec<wgpu::Adapter>)> =
+            std::sync::OnceLock::new();
+        let (instance, mut adapters) = INSTANCE
+            .get_or_init(|| {
+                let instance = Self::instance(None);
+                let adapters = gpui::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+                (instance, adapters)
+            })
+            .clone();
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
-                let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
                 Self::sort_adapters(&mut adapters, device_id_filter, None);
 
+                let mut skipped = Vec::new();
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
+                    if !headless_backend.accepts(adapter_info.device_type) {
+                        skipped.push(adapter_info.name);
+                        continue;
+                    }
                     let Some(target_format) = Self::headless_target_format(&adapter) else {
                         log::warn!(
                             "Adapter {:?} has no supported headless render target format",
@@ -335,7 +356,15 @@ impl WgpuContext {
                     }
                 }
 
-                anyhow::bail!("No usable headless GPU adapter found")
+                let hint = match headless_backend {
+                    HeadlessBackend::Hardware => "",
+                    _ => "; install Mesa's Lavapipe Vulkan driver to draw without a GPU",
+                };
+                anyhow::bail!(
+                    "No usable headless GPU adapter found for {}={} (skipped {skipped:?}){hint}",
+                    HeadlessBackend::ENV,
+                    headless_backend.name(),
+                )
             })?;
 
         let errors = DeviceErrorState::install(&device);
@@ -353,10 +382,7 @@ impl WgpuContext {
         ))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
     /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
     /// here without updating it.
@@ -364,8 +390,8 @@ impl WgpuContext {
         let required_usages =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         [
-            wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
         ]
         .into_iter()
         .find(|format| {
@@ -389,62 +415,62 @@ impl WgpuContext {
         let info = adapter.get_info();
         log::info!("Selected GPU adapter: {:?} ({:?})", info.name, info.backend);
         let backend = WgpuBackend::Native(info.backend);
-        let pipeline_cache = if !Self::requires_texture_instance_data(&adapter) {
-            DiskPipelineCache::load(&device, &info, crate::wgpu_renderer::STORAGE_BUFFER_SHADERS)
+        let uses_texture = Self::requires_texture_instance_data(&adapter);
+        let pipeline_cache = if !uses_texture {
+            DiskPipelineCache::load(&device, &info, crate::wgpu_renderer::CACHED_SHADERS)
         } else {
             None
         };
+        let device = Arc::new(device);
+        let pipelines = Arc::new(SharedPipelines::new(
+            Arc::clone(&device),
+            uses_texture,
+            pipeline_cache,
+        ));
 
         Self {
             instance,
             adapter,
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
-            pipeline_cache,
-            storage_shader: None,
-            prewarmed_pipelines: Arc::new(Mutex::new(None)),
+            pipelines,
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn pipeline_cache_arc(&self) -> Option<Arc<DiskPipelineCache>> {
-        self.pipeline_cache.clone()
+    /// The same device, with none of the pipelines that were built for it.
+    #[cfg(test)]
+    pub(crate) fn with_own_pipelines(&self) -> Self {
+        self.with_instance_transport(self.uses_texture_instance_data())
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn storage_shader_module(&self) -> Option<&wgpu::ShaderModule> {
-        self.storage_shader.as_deref()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn storage_shader_arc(&self) -> Option<Arc<wgpu::ShaderModule>> {
-        self.storage_shader.clone()
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn take_prewarmed_pipelines(
-        &self,
-        target_format: wgpu::TextureFormat,
-        alpha_mode: wgpu::CompositeAlphaMode,
-        uses_texture_instance_data: bool,
-        depth_prepass: bool,
-    ) -> Option<crate::wgpu_renderer::PrewarmedPipelines> {
-        if uses_texture_instance_data || depth_prepass {
-            return None;
+    #[cfg(test)]
+    pub(crate) fn with_instance_transport(&self, uses_texture: bool) -> Self {
+        let pipelines = SharedPipelines::new(Arc::clone(&self.device), uses_texture, None);
+        Self {
+            pipelines: Arc::new(pipelines),
+            ..self.clone()
         }
-        let mut slot = self.prewarmed_pipelines.lock();
-        if slot
-            .as_ref()
-            .is_some_and(|p| p.matches(target_format, alpha_mode))
-        {
-            slot.take()
-        } else {
-            None
+    }
+
+    /// The pipelines that every renderer on this device draws with.
+    pub(crate) fn pipelines(&self) -> &Arc<SharedPipelines> {
+        &self.pipelines
+    }
+
+    /// Whether a present can tell the compositor which parts of the window changed.
+    pub(crate) fn supports_partial_present(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        // SAFETY: the device is only asked for its extensions.
+        if let Some(device) = unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() } {
+            return device
+                .enabled_device_extensions()
+                .contains(&c"VK_KHR_incremental_present");
         }
+        false
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -524,9 +550,7 @@ impl WgpuContext {
                 dual_source_blending: ready.dual_source_blending,
                 color_texture_format: ready.color_texture_format,
                 errors: ready.errors,
-                pipeline_cache: ready.pipeline_cache,
-                storage_shader: ready.storage_shader,
-                prewarmed_pipelines: Arc::new(Mutex::new(ready.prewarmed_pipelines)),
+                pipelines: ready.pipelines,
             },
             surface_cfg,
             configured_now,
@@ -651,15 +675,21 @@ impl WgpuContext {
             device.limits(),
         );
 
+        let device = Arc::new(device);
+        let pipelines = Arc::new(SharedPipelines::new(
+            Arc::clone(&device),
+            Self::requires_texture_instance_data(&adapter),
+        ));
         let context = Self {
             instance,
             adapter,
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
             backend,
             dual_source_blending,
             color_texture_format,
             errors,
+            pipelines,
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -792,31 +822,27 @@ impl WgpuContext {
                         DiskPipelineCache::load(
                             &device,
                             &info,
-                            crate::wgpu_renderer::STORAGE_BUFFER_SHADERS,
+                            crate::wgpu_renderer::CACHED_SHADERS,
                         )
                     })
                     .flatten();
-                let storage_shader = (!uses_texture)
-                    .then(|| Arc::new(crate::wgpu_renderer::create_storage_shader_module(&device)));
-                let prewarmed_pipelines = storage_shader.as_deref().map(|shader| {
-                    crate::wgpu_renderer::PrewarmedPipelines::build(
-                        &device,
-                        shader,
-                        pipeline_cache.as_deref(),
-                        wgpu::TextureFormat::Bgra8Unorm,
-                        wgpu::CompositeAlphaMode::PreMultiplied,
-                    )
-                });
+                let device = Arc::new(device);
+                let pipelines = Arc::new(SharedPipelines::new(
+                    Arc::clone(&device),
+                    uses_texture,
+                    pipeline_cache,
+                ));
+                if !uses_texture {
+                    pipelines.prewarm();
+                }
                 Some(PrewarmedVulkanDevice {
                     adapter,
-                    device: Arc::new(device),
+                    device,
                     queue: Arc::new(queue),
                     dual_source_blending,
                     color_texture_format,
                     errors,
-                    pipeline_cache,
-                    storage_shader,
-                    prewarmed_pipelines,
+                    pipelines,
                     single_hardware_gpu,
                 })
             });
@@ -886,17 +912,19 @@ impl WgpuContext {
         TextureFormat,
         Arc<DeviceErrorState>,
     )> {
-        let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
-
-        if adapters.is_empty() {
-            anyhow::bail!("No GPU adapters found");
-        }
+        let mut adapters = Self::enumerate_adapters(instance).await?;
 
         if let Some(device_id) = device_id_filter {
             log::info!("GPUI_DEVICE_ID filter: {:#06x}", device_id);
         }
 
         Self::sort_adapters(&mut adapters, device_id_filter, compositor_gpu);
+        if adapters
+            .iter()
+            .any(|adapter| is_old_software_vulkan(&adapter.get_info()))
+        {
+            adapters.sort_by_cached_key(|adapter| presents_nothing(adapter, surface));
+        }
 
         // Log all available adapters (in sorted order)
         log::info!("Found {} GPU adapter(s):", adapters.len());
@@ -912,6 +940,10 @@ impl WgpuContext {
             );
         }
 
+        // Applications often run without a logger, so the error has to say why each adapter
+        // was rejected.
+        let mut rejections = String::new();
+
         // Test each adapter by creating a device and configuring the surface
         for adapter in adapters {
             let info = adapter.get_info();
@@ -922,6 +954,10 @@ impl WgpuContext {
                     info.name,
                     info.backend
                 );
+                rejections.push_str(&format!(
+                    "\n- {} ({:?}): skipped because it is a software renderer",
+                    info.name, info.backend
+                ));
                 continue;
             }
 
@@ -950,11 +986,34 @@ impl WgpuContext {
                         info.backend,
                         e
                     );
+                    // wgpu's validation errors span several lines and end with a newline.
+                    let reason = format!("{e:#}");
+                    rejections.push_str(&format!(
+                        "\n- {} ({:?}): {}",
+                        info.name,
+                        info.backend,
+                        reason.trim_end()
+                    ));
                 }
             }
         }
 
-        anyhow::bail!("No GPU adapter found that can configure the display surface")
+        anyhow::bail!("No GPU adapter found that can configure the display surface:{rejections}")
+    }
+
+    /// Lists the instance's adapters. If there are none, the error says why for each backend.
+    #[cfg(not(target_family = "wasm"))]
+    async fn enumerate_adapters(instance: &wgpu::Instance) -> anyhow::Result<Vec<wgpu::Adapter>> {
+        let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
+        if adapters.is_empty() {
+            // Enumeration doesn't say why it found nothing, but a failed request does.
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .map_err(|error| anyhow::anyhow!("No GPU adapters found: {error}"))?;
+            adapters.push(adapter);
+        }
+        Ok(adapters)
     }
 
     /// Sort adapters into a single priority order. Tiers (from highest to lowest):
@@ -1095,17 +1154,14 @@ impl WgpuContext {
     }
 
     pub fn uses_texture_instance_data(&self) -> bool {
-        Self::requires_texture_instance_data(&self.adapter)
+        self.pipelines.uses_texture_instance_data
     }
 
     fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
         if adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }
-        !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE)
+        !gl_supports_instance_buffers(adapter.get_downlevel_capabilities().flags)
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -1126,6 +1182,52 @@ impl WgpuContext {
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
     }
+}
+
+fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
+    // The path shaders bind arrays of 56-byte tiles and 40-byte curves.
+    flags.contains(
+        wgpu::DownlevelFlags::VERTEX_STORAGE
+            | wgpu::DownlevelFlags::FRAGMENT_STORAGE
+            | wgpu::DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED,
+    )
+}
+
+/// Whether frames that `adapter` presents to `surface` never reach the window, although
+/// configuring the surface and presenting both succeed.
+///
+/// Unless an X11 server offers DRI3 and shared-memory pixmaps, Mesa's software Vulkan driver
+/// sends it frames with `PutImage`. Before Mesa 24.0.2 it always gave them a depth of 24,
+/// which the server rejects for GPUI's windows with a depth of 32. The driver reports no
+/// opaque alpha mode for windows with an alpha channel, and always reports one on Wayland.
+///
+/// Fixed by <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/27605>.
+/// Remove this workaround once GPUI drops support for systems with an older Mesa, such as
+/// Ubuntu 22.04 and Debian 12.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn presents_nothing(adapter: &wgpu::Adapter, surface: &wgpu::Surface<'_>) -> bool {
+    is_old_software_vulkan(&adapter.get_info())
+        && !surface
+            .get_capabilities(adapter)
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::Opaque)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_old_software_vulkan(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan
+        && info.driver == "llvmpipe"
+        && mesa_version(&info.driver_info).is_some_and(|version| version < [24, 0, 2])
+}
+
+/// Reads the version out of a driver description such as `Mesa 23.2.1-1ubuntu3.1 (LLVM 15.0.7)`.
+#[cfg(not(target_family = "wasm"))]
+fn mesa_version(driver_info: &str) -> Option<[u32; 3]> {
+    let version = driver_info.strip_prefix("Mesa ")?;
+    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let mut parts = version[..end.unwrap_or(version.len())].split('.');
+    let mut part = || parts.next()?.parse().ok();
+    Some([part()?, part()?, part()?])
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1217,13 +1319,91 @@ fn should_defer_initial_configure(
         })
 }
 
+/// The latest failure of each backend that was tried for a window.
+///
+/// A backend's software pass tests every adapter its hardware pass did, so its error replaces the
+/// earlier one.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+pub(crate) struct BackendFailures(Vec<(wgpu::Backends, anyhow::Error)>);
+
+#[cfg(not(target_family = "wasm"))]
+impl BackendFailures {
+    pub(crate) fn record(&mut self, backends: wgpu::Backends, error: anyhow::Error) {
+        match self.0.iter_mut().find(|(tried, _)| *tried == backends) {
+            Some((_, last)) => *last = error,
+            None => self.0.push((backends, error)),
+        }
+    }
+
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        if self.0.is_empty() {
+            return anyhow::anyhow!("no GPU backend was tried");
+        }
+        let mut message = String::from("No GPU backend can draw this window");
+        for (backends, error) in self.0 {
+            let names: Vec<_> = backends.iter_names().map(|(name, _)| name).collect();
+            message.push_str(&format!("\n{}: {error:#}", names.join(", ")));
+        }
+        anyhow::anyhow!(message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CompositorGpuHint, DeviceErrorState, parse_pci_id};
     #[cfg(not(target_family = "wasm"))]
     use super::{
-        backend_attempts, names_opengl, names_vulkan_drivers, should_defer_initial_configure,
+        BackendFailures, WgpuContext, backend_attempts, is_old_software_vulkan, mesa_version,
+        names_opengl, names_vulkan_drivers, should_defer_initial_configure,
     };
+    use super::{CompositorGpuHint, DeviceErrorState, parse_pci_id};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::WgpuSurfaceConfig;
+    #[cfg(not(target_family = "wasm"))]
+    use gpui::{DevicePixels, size};
+    #[cfg(not(target_family = "wasm"))]
+    use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle};
+
+    #[test]
+    fn gl_requires_texture_instances_for_16_byte_only_bindings() {
+        use super::gl_supports_instance_buffers;
+        use wgpu::DownlevelFlags as Flags;
+
+        let storage = Flags::VERTEX_STORAGE | Flags::FRAGMENT_STORAGE;
+        assert!(!gl_supports_instance_buffers(storage));
+        assert!(gl_supports_instance_buffers(
+            storage | Flags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
+        ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn only_old_mesa_software_vulkan_is_a_last_resort() {
+        let old = |backend, driver: &str, driver_info: &str| {
+            is_old_software_vulkan(&wgpu::AdapterInfo {
+                backend,
+                driver: driver.into(),
+                driver_info: driver_info.into(),
+                ..wgpu::AdapterInfo::new(wgpu::DeviceType::Cpu, backend)
+            })
+        };
+        let ubuntu_22_04 = "Mesa 23.2.1-1ubuntu3.1~22.04.4 (LLVM 15.0.7)";
+        assert!(old(wgpu::Backend::Vulkan, "llvmpipe", ubuntu_22_04));
+        assert!(old(wgpu::Backend::Vulkan, "llvmpipe", "Mesa 24.0.1"));
+        assert!(!old(wgpu::Backend::Vulkan, "llvmpipe", "Mesa 24.0.2"));
+        assert!(!old(wgpu::Backend::Vulkan, "radv", ubuntu_22_04));
+        assert!(!old(wgpu::Backend::Gl, "llvmpipe", ubuntu_22_04));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn mesa_versions_are_read_from_the_driver_info() {
+        assert_eq!(mesa_version("Mesa 22.3.6 (LLVM 15.0.6)"), Some([22, 3, 6]));
+        assert_eq!(mesa_version("Mesa 24.0.2"), Some([24, 0, 2]));
+        assert_eq!(mesa_version("Mesa 24.0.0-rc2 (git-1234)"), Some([24, 0, 0]));
+        assert_eq!(mesa_version("550.54.14"), None);
+        assert_eq!(mesa_version("Mesa"), None);
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
@@ -1366,6 +1546,111 @@ mod tests {
             Some("replacement")
         );
         assert_eq!(replacement.observe_error(&mut generation), None);
+    }
+
+    /// An instance with only wgpu's no-op backend. When enabled, the backend lists one software
+    /// adapter, which can't present to any surface.
+    #[cfg(not(target_family = "wasm"))]
+    fn noop_instance(enable: bool) -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions {
+                    enable,
+                    device_type: Some(wgpu::DeviceType::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn noop_surface(instance: &wgpu::Instance) -> wgpu::Surface<'static> {
+        // SAFETY: The instance only has the no-op backend, which never reads the handles.
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Web(WebDisplayHandle::new())),
+                raw_window_handle: RawWindowHandle::Web(WebWindowHandle::new(0)),
+            })
+        }
+        .unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    const SURFACE_CONFIG: WgpuSurfaceConfig = WgpuSurfaceConfig {
+        size: size(DevicePixels(1), DevicePixels(1)),
+        transparent: false,
+        preferred_present_mode: None,
+        desired_maximum_frame_latency: 2,
+    };
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn selection_error_says_why_each_adapter_failed() {
+        let instance = noop_instance(true);
+        let surface = noop_surface(&instance);
+        let error = WgpuContext::new(instance, &surface, &SURFACE_CONFIG, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "No GPU adapter found that can configure the display surface:\n\
+             - noop wgpu backend (Noop): no compatible surface formats"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn selection_error_lists_skipped_software_adapters() {
+        let instance = noop_instance(true);
+        let surface = noop_surface(&instance);
+        let error = WgpuContext::new_rejecting_software(instance, &surface, &SURFACE_CONFIG, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "No GPU adapter found that can configure the display surface:\n\
+             - noop wgpu backend (Noop): skipped because it is a software renderer"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn selection_error_says_why_backends_have_no_adapters() {
+        let error = gpui::block_on(WgpuContext::enumerate_adapters(&noop_instance(false)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("No GPU adapters found: "), "{error}");
+        assert!(error.contains("noop not explicitly enabled"), "{error}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn window_error_keeps_the_last_failure_of_every_backend() {
+        use wgpu::Backends;
+        let mut failures = BackendFailures::default();
+        for (backends, error) in [
+            (Backends::VULKAN, "software skipped"),
+            (Backends::GL, "no EGL display"),
+            (Backends::VULKAN, "no compatible formats"),
+        ] {
+            failures.record(backends, anyhow::anyhow!(error));
+        }
+        assert_eq!(
+            failures.into_error().to_string(),
+            "No GPU backend can draw this window\n\
+             VULKAN: no compatible formats\n\
+             GL: no EGL display"
+        );
+        assert_eq!(
+            BackendFailures::default().into_error().to_string(),
+            "no GPU backend was tried"
+        );
     }
 
     #[test]

@@ -49,6 +49,8 @@ Historical measurements refer to the revisions and conditions described in the e
 - Test scheduler lock order | `f750536cf2dfc5d3f7b6fd06aae9733a4914a31a` | `TestScheduler::block_until` took the RNG lock and, inside the same statement, the state lock to read its timeout tick range, while `schedule_local` and `schedule_background_with_priority` take state and then RNG. A timed block (the `App::shutdown` every `#[gpui::test]` teardown makes, even with no quit handler) and a wake scheduled from another thread, such as a channel send from a worker, could each hold one lock and wait forever for the other. The tick range is now copied out of state before RNG is taken, so every path takes state before RNG or never both, and the struct documents that order. Test-only scheduler code only; `PlatformScheduler` has neither lock. No timing claim | Evidence: `timed_wait_finishes_against_wakes_from_another_thread` in `crates/gpui-pre-scheduler/src/test_scheduler/lock_order.rs` holds the timed block between its two acquisitions and a foreground or background wake while it holds state, then requires both to finish; each check runs in a child process under a 60 s watchdog. With the old nested order restored at the same barriers both checks report the deadlock after 10 s, and with the inner limit lifted the watchdog kills both children at 60 s. The check is exposed under `test-support` as `TestScheduler::check_timed_wait_against_foreground_wake` and `check_timed_wait_against_background_wake`, and `gpui-pre/test-support` enables `scheduler/test-support` so a consumer can run it on its pin; Flea 0.4.4 unit FX-MDHANG holds the stacks of the forced deadlock on the old revision | Fork only; submission unrecorded.
 - Self-balancing paged BoundsTree | `5a7b1858eb392a1c78cf89f468216dd93968cb30` | No timing claim; eight-lane pages use sortable ScaledPixels corners for overlap searches and retain the fork's `insert(bounds) -> u32` draw order | Evidence: the naive-Vec oracle and page invariant tests in `crates/gpui-pre/src/bounds_tree.rs` cover random, grid, stripe, overlap, nested, cluster, overlay, clear/reuse, and floating-point edge cases | Adapted from upstream [#67446](https://github.com/zed-industries/gpui/commit/1b1bc2579102d105bcdfb3fed474dd4356cba201) and [#67443](https://github.com/zed-industries/gpui/commit/fb771c6b26).
 
+- Wave 4A subtree caching | Wave 4A | Cached views and `memo(id, stamp, build)` replay accessibility, input, and scene ranges, including whole-device-pixel moves. AccessKit gets incremental updates and inspection retains the full tree. | Evidence: subtree cache, AccessKit diff, moved-image parity, and partial present damage tests | Fork only. Submission unrecorded.
+
 - Cached views and AccessKit | `ea1d60348154d4ef76f68a294de9db6557e87547` | No timing claim; rebuilds nodes, focus, bounds, and actions on active accessibility frames | Evidence: cached_view_rebuilds_accessibility_each_frame reproduces the missing button and click on 5d9ba407b8 and covers cache reuse after deactivation | Fork fix ADV1-GPUI-F2A.
 - Image input limits | `61dab2784787bd9406f94d622a0973faf80862e3` | No timing claim; caps local files at 128 MiB, remote images at 32 MiB, and HTTP error bodies at 1 KiB, with a 60-second request deadline | Evidence: local read and fake HTTP tests in elements/img.rs | Port of zed-industries/gpui#68008 (24084dc6c3).
 - Compositor-assigned layer-shell size | `624d724224226addb7972fc613ce0d0add0a8048` | No timing claim; preserves zero protocol dimensions and keeps the initial drawable at least one pixel per axis | Evidence: layer_shell_size_tests in wayland/window.rs | Port of zed-industries/gpui#61368 (7e34f82534).
@@ -116,20 +118,20 @@ than ported. Lazy path textures are superseded by the 0.3.0 path tile pipeline.
 
 Ported on this branch in the slim build commit that follows the import:
 
-- Slim optional features, Linux part: `oo7`, `notify-rust` and `ashpd` sit behind
-  the `credentials`, `notifications` and `xdg-portal` features of
+- Slim optional features, Linux part: `oo7` sits behind `credentials` and
+  `ashpd` behind `notifications` and `xdg-portal` in
   `gpui_platform_linux` and `gpui_platform`; `font-kit` is a feature of both;
   DDS, OpenEXR, farbfeld, HDR, QOI, TGA and rayon sit behind `gpui`'s
   `extra-image-formats`; the Linux wgpu build drops the `metal` and `webgpu`
   features. Default features keep every service. With
   `default-features = false` and `wayland`, `x11`, `font-kit`, `multithreaded`
-  on `gpui_platform`, the tree has no `zbus` 6, `ashpd`, `oo7` or `notify-rust`.
+  on `gpui_platform`, the tree has no `zbus` 6, `ashpd` or `oo7`.
   Without `xdg-portal`, file pickers return an error, idle sleep prevention is
   unavailable, sleep, wake and power profile events are not reported, and URIs
   open through the desktop launchers only.
 - Linux platform without smol: `async-process` runs the launchers and the GPUI
-  background executor runs the logind listener; `smol` remains a development
-  dependency of the power profile test.
+  background executor runs the logind listener. The power profile test uses
+  `async-io`.
 - Intra-fork path dependencies: superseded, since every 0.3.0 workspace
   dependency already names a sibling path with an exact version.
 
@@ -167,7 +169,7 @@ is built and tested; the earlier three do not build on their own.
 | 16 | Main-loop ownership and test teardown | Ported | `52e507e4` |
 | 17 | Keyboard input before a keymap | Ported | `e55f33e4` |
 | 18 | Unicode line breaking and wrapped bidi | Ported; the fork's UAX 14 wrapping replaces the 0.3.0 wrap pass, and wrap boundaries name logical glyphs | `dfff369c` |
-| 19 | Backdrop blur in paint order | PARKED: no consumer call site; the 0.3.0 opaque quad prepass needs a split pass design | none |
+| 19 | Backdrop blur in paint order | Written anew in Wave 3B-2, see below: a dual filter in place of the fork's blur. A frame that shows a blur is drawn without the opaque quad prepass, which Linux builds only have in tests | Wave 3B-2 commit |
 | 20 | Per-frame GPU completion feedback | Ported | renderer commit, `52e507e4` |
 | 21 | Keyboard drags and native drag images | Ported | `e55f33e4` |
 | 22 | Live locale text epochs | Ported | `dfff369c` |
@@ -192,7 +194,7 @@ is built and tested; the earlier three do not build on their own.
 | 41 | Linux async runtime dependencies | Ported | slim build commit |
 | 42 | Wayland IME preedit | Ported onto the 0.3.0 UTF-16 conversion | `e55f33e4` |
 | 43 | CI entity leak detection | Build switch upstream; CI export kept | `e55f33e4` |
-| 44 | Backdrop blur input guards | PARKED with row 19 | none |
+| 44 | Backdrop blur input guards | Ported with row 19: `paint_backdrop_blur` ignores a radius that is not positive and finite and caps it at 256 device pixels, and `Scene` drops what is out of range | Wave 3B-2 commit |
 | 45 | Slim optional features | Linux part ported; optional `schemars` and `std::io::pipe` not ported | slim build commit |
 | 46 | Draw buffer reuse | Ported on top of upstream per-frame instance buffer, scene sort, dedicated oversized atlas textures and `TabStopMap` capacity: one shared instance bind group across primitive kinds, reused instance staging buffer with single per-frame storage upload, unchanged uniform skip, reused path scratch vectors, and pass state caching | `4565cefa`, `270e5e88` |
 | 47 | Text shaping cache | Ported | `dfff369c` |
@@ -211,6 +213,24 @@ Follow-up commit, from running the Flea test suite on the port:
   tiles until a later frame left them unpainted, so a hidden picture stayed in
   GPU memory. Painting the image again uploads it again. Pictures that are only
   no longer painted keep the 0.3.0 inactive budget.
+- Wave 5C-2 ports renderer-thread atlas ownership (#741), deferred draws (#731),
+  optional raster decoding and BGRA readback (#585, #591), and Linux renderer
+  fixes (#537, #687, #688, #690, #692, #704, #1233). X11 retries a deferred
+  present from its refresh timer, including after Expose. Two refresh-length
+  waits precede exponential backoff. After six retries, the timer parks. An
+  Expose or a fresh draw during the final cooldown arms one attempt at its
+  deadline. A renderer rebuild bypasses the cooldown, and a successful present
+  clears the backoff. Ordinary frame requests retain the fork's power and
+  inactivity throttles. A due X11 retry
+  explicitly requests presentation, and Wayland keeps its own retry policy.
+  Explicit image drops still evict immediately and retire the image's weak
+  entry directly, including tiles rasterized at different SVG sizes. An
+  eviction epoch triggers tile generation checks before cached paint is reused
+  or a scene is submitted. Drops of unrelated images leave valid paint intact.
+  Weak entries for implicit drops are pruned in one pass. The X11 refresh, bulk
+  atlas, and eviction pixel tests cover these fork behaviors. Adapter
+  classification tests cover the legacy Mesa fallback.
+  The catalog exercises installed Vulkan and OpenGL drivers.
 - `Window::painted_quads` returns each quad as `paint_quad` received it, at the
   draw order of its first kept piece, instead of the interior and border strips
   the 0.3.0 scene draws. The record exists only under `test` and `test-support`
@@ -256,9 +276,9 @@ Renderer memory and per-frame work, from the A/B comparison with the 0.3.9 fork:
   fails fall back to `queue.write_texture`.
 
 The public items of the 0.3.9 fork were compared by name and signature with this
-port. Apart from the parked blur items (`Styled::backdrop_blur`,
-`Window::paint_backdrop_blur`, `BackdropBlur` and its radius clamp), every item
-the fork added is present with the same signature. Upstream 0.3.0 signature
+port. The blur items (`Styled::backdrop_blur`, `Window::paint_backdrop_blur` and
+`BackdropBlur`) came back with Wave 3B-2, and `BackdropBlur` has other fields than in
+the fork. Every other item the fork added is present with the same signature. Upstream 0.3.0 signature
 changes the fork did not make, such as `Keystroke::parse(&'static str)`, the
 async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has them.
 
@@ -323,3 +343,683 @@ async `App::open_window` and `Window::paint_layer(f)`, are kept as upstream has 
   from the time of older runs reads as held.
   Two more exceptions: on rootless Xwayland a hold across a workspace switch can give one more
   fresh press, and under twm a key released outside during a mouse drag reads as held once.
+- Wayland multi-seat binding. The first supported `wl_seat` (version 5 or newer) stays
+  active while other seats appear. When the active global disappears, GPUI releases its
+  input and selection devices, clears cached modifiers and both selections (including
+  pending offers), and ends any incoming drag. It ignores late events from the removed
+  devices and binds the first supported seat still advertised. If none survives, the
+  next supported announcement can bind. Covered by `seat_binding_tests` in
+  `crates/gpui_platform_linux/src/linux/wayland/seat_binding_tests.rs`.
+
+## Wave 1A frame timing and wgpu visuals
+
+- Animation elements, spring elements, and scene sprites sample the target
+  presentation time through `Window::frame_time()`. The fallback clock is set
+  for both draws and present-only ticks. Elapsed time saturates on backward
+  timestamps, and springs retain their last integrated timestamp. A stepped
+  animation wakes when the executor clock reaches the step's own time on the
+  frame clock, however far ahead the current frame's target is, so each step
+  draws once. Frame-cap wakes count from executor time. Zero-duration one-shots
+  finish immediately, and zero-duration loops keep their start pose without
+  waking. If a step is already due on the executor but the frame clock has not
+  reached it, the animation requests the next frame and sets no timer.
+- Wayland reports a target presentation time only while it requests a frame.
+  Between frames it keeps the last target to keep later ones monotonic, but
+  `Window::frame_time()` falls back to the draw's own clock. An input event that
+  draws after an idle period therefore starts new animations and springs at the
+  input, not at the last frame before the idle period.
+- [#353](https://github.com/zed-industries/gpui/pull/353) by ignito-pg and Lukas
+  Wirth mixes gradient stops in sRGB or Oklab and writes sRGB colors. Surfaces
+  that expose only sRGB formats use a non-sRGB view where supported.
+- [#370](https://github.com/zed-industries/gpui/pull/370) by Koimsurai and Lukas
+  Wirth and [#473](https://github.com/zed-industries/gpui/pull/473) by Punith
+  Reddy clamp polychrome, monochrome, and LCD sprite sampling to the centers
+  of each atlas tile's edge texels. This prevents neighboring tiles from
+  bleeding into scaled or transformed sprites.
+- [#447](https://github.com/zed-industries/gpui/pull/447) by W4HO passes quad,
+  shadow, underline, and polychrome sprite instance data in flat varyings.
+  Both WGSL instance transports use these varyings, including the native
+  storage-buffer shader compiled to SPIR-V by Naga.
+- [#812](https://github.com/zed-industries/gpui/pull/812) by Lukas Wirth
+  projects the box onto the CSS gradient direction, so a wide or tall box
+  does not skew the angle. Equal and reversed stops switch colors at the
+  first stop. The fork uses exact unit vectors at 0, 90, 180, and 270 degrees,
+  so a row or column of pixels that lies on such a stop is one color.
+- [#928](https://github.com/zed-industries/gpui/pull/928) by skidium
+  applies the CSS corner growth rule to positive and negative spread for drop
+  and inset shadows. Sharp corners stay sharp and radii are clamped at zero.
+- The wgpu shadow fragment shader adds a Bayer offset of up to 0.5/255 to
+  fractional final alpha before blending. Fully transparent and fully opaque
+  pixels retain their alpha. Black shadow RGB stays black.
+- The wgpu atlas tests share the renderer tests' persistent headless device.
+  On Vulkan Loader 1.4.309, parallel Vulkan device teardown could crash
+  another atlas test in `vkSetDebugUtilsObjectNameEXT` during device creation.
+  Each test still owns its atlas, and both Vulkan cache layers stay enabled.
+  Each atlas test also fails on wgpu validation errors its own thread raises.
+
+## Wave 1B memory bounds, lists, scrolling, and accessibility
+
+### Memory
+
+- [#766](https://github.com/zed-industries/gpui/pull/766) by Visual caps `TextSystem::raster_bounds` at 65,536 entries
+  and clears it when fonts are added.
+- [#767](https://github.com/zed-industries/gpui/pull/767) by Lukas Wirth bounds the idle text caches: glyph widths, line
+  wrappers, font lookups, and layout buffers. It adds the `hashlink` crate. The
+  fork keeps its text epoch. A line wrapper takes its font and its width
+  snapshot under one pool lock, so both come from the same epoch, and
+  installing fonts evicts idle widths and rejects wrappers returned late. The
+  held-line retention across redraws is unchanged.
+- [#778](https://github.com/zed-industries/gpui/pull/778) by Lukas Wirth stores conditional styles, canvas callbacks, and
+  the interactivity of `div`, `img`, `svg`, and `uniform_list` in the element
+  arena, and keeps one list of mouse listeners per element. Mouse listeners
+  still occupy one slot each in the frame and still map mirrored events before
+  they run. `Interactivity::base_style` is now a `StyleRefinement`, not a
+  `Box<StyleRefinement>`, and the standalone `GroupStyle` is deprecated.
+- [#798](https://github.com/zed-industries/gpui/pull/798) by Lukas Wirth allocates the ARIA, keyboard, and drag and drop
+  state of an element on first use. `external_drag_at_start` uses the same
+  storage.
+- [#803](https://github.com/zed-industries/gpui/pull/803) by Lukas Wirth registers mouse move listeners for hover styles
+  and drags only when the element has them.
+
+### Data structures and macros
+
+- [#1127](https://github.com/zed-industries/gpui/pull/1127), [#1128](https://github.com/zed-industries/gpui/pull/1128), [#1129](https://github.com/zed-industries/gpui/pull/1129),
+  [#1130](https://github.com/zed-industries/gpui/pull/1130), and [#1131](https://github.com/zed-industries/gpui/pull/1131) by Lukas Wirth fix `sum_tree`: seeking forward from
+  before the first item keeps the items, a finished `Iter` stays finished,
+  `TreeMap::remove_range` ignores inverted ranges, `find_exact` respects `Bias`
+  at a leaf, and `SumTree::edit` stores a repeated key once.
+- [#1179](https://github.com/zed-industries/gpui/pull/1179) by Lukas Wirth derives `Action` for empty braced and tuple
+  structs.
+
+### Lists and scrolling
+
+- [#403](https://github.com/zed-industries/gpui/pull/403) by Paul G reveals rows that are not measured yet and resumes
+  tail following only when layout reached the last row. Rows that stream in
+  below the viewport no longer resume it early.
+- [#478](https://github.com/zed-industries/gpui/pull/478) by Lukas Wirth fixes `uniform_list` scrolling and child
+  geometry. [#588](https://github.com/zed-industries/gpui/pull/588) needs it. `fixed_item_size` keeps skipping the
+  measurement pass.
+- [#588](https://github.com/zed-industries/gpui/pull/588) by Lukas Wirth keeps small scroll deltas at large offsets.
+- [#592](https://github.com/zed-industries/gpui/pull/592) by Lukas Wirth fixes the visible row lookup and nested scroll
+  anchors in `Div`.
+- [#384](https://github.com/zed-industries/gpui/pull/384) by Punith Reddy and Lukas Wirth clamps a scroll offset when the
+  scroll event arrives, so the next render reads a valid offset.
+- [#755](https://github.com/zed-industries/gpui/pull/755) by Fardad Mohammadi and Lukas Wirth applies a list's scroll
+  events in order between paints. `ScrollDelta::coalesce` is deprecated. The
+  fork ends the scroll handler's `visible_range` at the last painted row, so
+  padding, a short list, or an empty list never adds a row past the end. It
+  sums row heights in `f64`, so scrolling and the range stay exact far down a
+  long list, including at its bottom.
+- [#811](https://github.com/zed-industries/gpui/pull/811) by Lukas Wirth takes scroll padding from the resolved layout, so
+  percentage padding uses the width of the containing block. The fork records
+  the element being prepainted in `Window::with_prepaint_layout`.
+- [#1025](https://github.com/zed-industries/gpui/pull/1025) by Kanq, Khangdz82, and Lukas Wirth keeps an empty padded
+  scroll container, an image, or an SVG at offset zero.
+
+### Accessibility
+
+- [#321](https://github.com/zed-industries/gpui/pull/321) by @wangdiandao adds `aria_disabled`.
+- [#539](https://github.com/zed-industries/gpui/pull/539) by Alex Nikolaev converts the 1-based `aria_position_in_set` to
+  AccessKit's 0-based index.
+- [#638](https://github.com/zed-industries/gpui/pull/638) by Koimsurai gives the root node the bounds of the window. The
+  fork rounds them to whole device pixels like every other node.
+- [#751](https://github.com/zed-industries/gpui/pull/751) by Fardad Mohammadi rounds node bounds to whole device pixels.
+  In a mirrored window the fork rounds first and mirrors the device pixels, so
+  a node still matches its painted quad ([#22](https://github.com/thisisgm/gpui-omarchy/pull/22)).
+
+### Test platform
+
+- `TestPlatform` keeps credentials in memory, one entry per URL, and each app
+  has its own store. `TestAppContext::fail_next_credentials_write`,
+  `fail_next_credentials_read`, and `fail_next_credentials_delete` each queue
+  one failure that leaves the store unchanged. `reset_credentials` clears the
+  store and the queued failures.
+
+## Wave 1C Linux X11, Wayland, and GPU diagnostics
+
+### X11 pointer and input method
+
+- [#1007](https://github.com/zed-industries/gpui/pull/1007) by Riccardo Bartoli reads XInput2 pointer positions as 16.16
+  fixed point: one pixel is 65,536 units, not 65,535.
+- [#836](https://github.com/zed-industries/gpui/pull/836) by BlueCannonBall keeps scroll valuators as 64-bit integers, so
+  small wheel movements survive a large cumulative position.
+- [#944](https://github.com/zed-industries/gpui/pull/944) by hiro-torii ignores an empty XIM preedit when the field has no
+  marked text. The fork has no shared `ImeInput` for X11, so
+  `apply_xim_preedit` holds the rule. Compose and dead keys are unchanged.
+
+### X11 drag and drop
+
+- [#533](https://github.com/zed-industries/gpui/pull/533) by Lukas Wirth prefers `text/uri-list` over plain text, for types
+  listed in `XdndEnter` and in `XdndTypeList`.
+- [#947](https://github.com/zed-industries/gpui/pull/947) by zzwong uses the position that the source sent, not the pointer
+  position at the time the message is handled.
+- Fork: `x11/dnd.rs` holds the state of the drag over a window and builds the
+  replies to its source. `XdndStatus` and `XdndFinished` now say whether the
+  drop is taken. A drag is rejected, with no action, when it offers no readable
+  type, when its source cannot convert the data, when the data holds no `file:`
+  URL, or when a modal child blocks the window. An accepted drop is always a
+  copy, because dropped files are only read. While the data is still on its way
+  the status accepts, and a second status takes that back if the read finds no
+  file. A drop that arrives before its data waits for it, and `XdndFinished`
+  follows the delivery.
+- Fork: the data is requested once per drag, through a requestor window that
+  lives as long as the read. A late answer to an earlier drag, a failure
+  included, goes to a window that is gone. A failure may leave out its target,
+  as Qt does, but it must name the right requestor and selection. Data must
+  have the requested type (or a text encoding, for a text type) and is read
+  whole, up to 64 MiB. Data sent in parts (`INCR`) is refused. A source that
+  does not answer in 2 seconds is refused.
+- Fork: a drag ends once, whoever ends it. If the source had dropped and the
+  window closes, or a new drag arrives, or the data does not come, the source
+  gets a negative `XdndFinished`. The app forgets the files even when a modal
+  child blocks the window, so they cannot join the next drop.
+- Fork: `App` records the window that dragged files entered. When that
+  window closes, GPUI forgets the files before the close observers run, so
+  they cannot reach a window that opens later. Closing another window leaves
+  the drag alone. This applies on every platform.
+- Fork: a draw takes the active drag out of `App` while it runs `can_drop`, the
+  drag-over styles and the drag's view. `App::with_active_drag` puts it back
+  only if it is still the active drag: that code neither stopped it, closed
+  its window, started another one, nor gave another one to the platform.
+- Fork: every drag has an ID that is never used again, and a drag that the
+  platform takes keeps its ID there. A drag that starts in the app replaces the
+  platform's one, whose drop, exit, end and closed source window then leave the
+  new drag alone. A payload goes out only with the drag that it was made for,
+  and a mouse up drops or ends only the drag that was active when it began, even
+  while a draw has that drag out of its slot.
+- Fork: a drag that comes back is known by its offer, not by its window or its
+  paths. On Wayland the source offers one more type, `pid/drag/` and a random
+  number. `DragToken` compares it when an offer enters, until the drag is
+  dropped, and `DataOffer` keeps it out of the types that the app sees. A match
+  arrives as `FileDropEvent::OwnDragEntered`, which restores the drag in its
+  source window. Any other offer there arrives as `Entered`, suspends the old
+  drag, and brings its own files. If a draw has the old drag out of its slot,
+  that drag cannot be suspended and ends instead. Older versions skip `pid/`
+  types. `DataOffer` keeps the token as a number, read only from the exact type,
+  and a motion does not copy the offer.
+- Fork: `App::admit_file_drop` decides once per platform drag event whether the
+  drag may act in the window. While a drag that began in the app is active it
+  may not: no mouse event is made from the event, no payload or view is
+  created, and the new drag's payload callback stays unused. A drag that a
+  listener starts during a platform move is not moved or promoted by that move.
+  A move or a drop needs an active drag that the platform owns, so an offer that
+  was declined stays without effect after the app's own drag ends.
+- Fork: `DispatchEventResult::file_drop_accepted` says whether a drop released
+  the platform's drag, whether or not a listener wanted it. X11 sends it in
+  `XdndFinished`. Wayland refuses the offer without it, unless an
+  `App::on_native_drop` callback took the drop.
+- `App::on_native_drop` still decides drops on Wayland only.
+
+### X11 windows
+
+- [#302](https://github.com/zed-industries/gpui/pull/302) by zzwong converts `window_min_size` to device pixels.
+- [#532](https://github.com/zed-industries/gpui/pull/532) by Lukas Wirth keeps a minimized window's maximized state.
+- [#710](https://github.com/zed-industries/gpui/pull/710) by Lukas Wirth opens a window at the requested X position, without
+  the 2-pixel offset.
+- [#714](https://github.com/zed-industries/gpui/pull/714) by itsfuad reports a window as hidden when the window manager sets
+  `_NET_WM_STATE_HIDDEN`. The fork parks its refresh timer on hidden windows,
+  and the tick that follows showing the window repaints what was exposed
+  meanwhile.
+- [#785](https://github.com/zed-industries/gpui/pull/785) by Lukas Wirth implements `Window::set_input_region` through the
+  SHAPE extension.
+
+### Wayland windows and keyboard
+
+- [#508](https://github.com/zed-industries/gpui/pull/508) by Lemmy takes the compositor's size when a window leaves the
+  maximized state. The saved size is used only when the compositor sends none.
+- [#307](https://github.com/zed-industries/gpui/pull/307) by sanford implements `Window::request_attention` through
+  xdg-activation, with no input serial and with the app ID if the window has
+  one. An active window asks for nothing. The compositor decides what the
+  request does: it may mark the window, focus it, or ignore it.
+- Fork: a pressed key repeats only if the keymap says that it repeats. A key
+  that does not repeat leaves the repeat of another held key alone. A repeat
+  rate of zero starts no timer.
+
+### Both backends
+
+- [#776](https://github.com/zed-industries/gpui/pull/776) by Lukas Wirth returns the title of a window from
+  `Window::window_title` on X11, on Wayland, in headless windows, and in tests.
+- [#575](https://github.com/zed-industries/gpui/pull/575) by V follows the desktop's `font-antialiasing` and
+  `font-rgba-order` settings for text in `TextRenderingMode::PlatformDefault`.
+  It needs the `xdg-portal` feature; without it such text stays subpixel. The
+  fork shares the setting with every text epoch made from the platform's text
+  system, and X11 wakes the parked refresh timer to repaint. An application
+  that sets its own rendering mode sees no change.
+
+### GPU
+
+- [#919](https://github.com/zed-industries/gpui/pull/919) by Oliver Valiente names the reason each GPU adapter was rejected in
+  the error of a window that cannot open. The fork tries Vulkan before GL, so
+  the error also keeps the last failure of each backend. The order of attempts
+  is unchanged.
+- [#703](https://github.com/zed-industries/gpui/pull/703) by Lukas Wirth takes the texture size limit of the new device after
+  a device loss.
+
+### Not ported
+
+- [#914](https://github.com/zed-industries/gpui/pull/914) by zzwong is already covered. The fork records each Wayland drag
+  position while the dropped data is still being read, and
+  `pending_read_retains_latest_motion` tests it.
+
+## Wave 2A headless windows, visual tests, and frame inspection
+
+### Headless windows
+
+- [#960](https://github.com/zed-industries/gpui/pull/960) by Lukas Wirth gives headless Linux apps `HeadlessWindows`: windows
+  that tick frames on a coalesced 60 Hz timer, report resizes, keep their
+  window mode, and use the platform's appearance. They replace the fork's inert
+  headless window. Their scale factor is always 1. They are never active, so by
+  default `WindowOptions::inactive_frame_interval` limits them to about 30 fps.
+- [#998](https://github.com/zed-industries/gpui/pull/998) by Lukas Wirth adds two features.
+  `headless-renderer` gates offscreen drawing without `test-support` and is off
+  by default. `text-system` shapes text in headless apps without `wayland` or
+  `x11`, which already include it. The Linux platform crate now also builds
+  with no backend at all.
+- [#962](https://github.com/zed-industries/gpui/pull/962) by Lukas Wirth lets `VisualTestAppContext` and
+  `Window::render_to_image` work on Linux. Wayland and X11 windows and the
+  headless renderer share one offscreen readback path. The fork's
+  `visual_test_platform` draws offscreen when no display is named. It never
+  takes `XDG_ACTIVATION_TOKEN` or `WAYLAND_SOCKET` out of the environment, since
+  tests start with other threads running. For the same reason the probe for the
+  compositor's GPU connects to `WAYLAND_DISPLAY` itself instead of through
+  `Connection::connect_to_env`, which takes `WAYLAND_SOCKET`.
+- `GPUI_HEADLESS_BACKEND` is the fork's own. `software` accepts adapters of
+  `DeviceType::Cpu` only, such as Lavapipe and llvmpipe, `hardware` rejects
+  them, and `auto` prefers hardware and falls back to software. `noop` creates
+  no wgpu instance, so no graphics driver is loaded, while layout, scenes,
+  hitboxes, and accessibility trees are still produced. Another name is an
+  error. Unset, headless apps draw nothing and `current_headless_renderer` uses
+  `auto`. Windows on a display ignore it.
+- Every headless backend uses one wgpu instance and one list of adapters, which
+  are never dropped. The Vulkan loader can crash a thread that creates a device
+  while another one destroys an instance. With OpenGL, each enumeration wraps the
+  instance's one EGL context in a lock of its own, so devices from separate
+  enumerations fail with `BadAccess` when two threads draw. A device that replaces
+  a lost one comes from the same list. The process keeps a lost device until its
+  adapter has a newer one: OpenGL devices of one adapter share a context, and
+  dropping the newest device unbinds the vertex array that the others draw with, so
+  their frames stay black.
+
+### Visual tests
+
+- `crates/gpui_visual_tests` comes from [#440](https://github.com/zed-industries/gpui/pull/440) by Lukas Wirth and its later
+  changes. `render_scenes` draws a catalog of scenes at several scale factors,
+  and `compare_scenes` compares two sets of images. Without its `test-support`
+  feature the crate has no GPUI dependency, and nothing depends on it.
+- The fork adds scenes for mirrored windows, wrapped bidirectional paragraphs,
+  hanging spaces, glyph runs kept between frames, and subpixel text. Test
+  windows report subpixel support only after
+  `simulate_window_subpixel_rendering_support`, so other captures stay
+  grayscale.
+- `tests/invariants.rs` lets a channel of a translated scene differ by 4, where
+  upstream allows 2: `TRANSLATION_TOLERANCE`. Dithering depends on a pixel's
+  position in the window and adds up where shadows overlap.
+- The mixed runs of `text_shaping` name their font families. The upstream scene
+  used the family only to choose a color, so every run was IBM Plex Sans.
+- The scenes use only fonts in the repository. The one new font is Noto Sans
+  Hebrew, 27 KB.
+
+### Frame inspection
+
+- `Window::rendered_scene`, `rendered_hitboxes`, `rendered_debug_bounds`,
+  `frame_cache_stats`, and `last_a11y_update` read what the last frame
+  produced. They need `test-support` or the new `devtools` feature. A release
+  build without either has neither the methods nor the state behind them.
+- `Window::set_a11y_inspected` builds the accessibility tree without assistive
+  technology. Like assistive technology, it turns off view caching. The
+  platform receives no tree that it did not request.
+- `NodeDebugInfo` names the element, the view, and the source location behind
+  each accessibility node. The view name of an `Entity<T>` root is now the name
+  of `T`. View names are recorded only while a tree is built, and each tree
+  starts without the names of the last one.
+
+### Tests
+
+- The `bench_metrics` page fault test maps its own pages with huge pages
+  turned off and expects one fault for each page. The old test touched a heap
+  buffer, which a few 2 MiB huge page faults could cover.
+
+### Right-to-left text
+
+- cosmic-text 0.19's no-wrap layout skips a leading span whose direction
+  differs from the paragraph. GPUI uses cosmic-text's word-wrap path with
+  no width limit for those paragraphs. This keeps leading digits in Hebrew
+  and Arabic text and preserves their original UTF-8 byte indices. GPUI
+  still controls actual line breaks.
+
+### Not ported
+
+- The macOS and Windows parts of these changes, the GitHub Pages site and daily
+  workflow of the visual tests, and their Arabic, Devanagari, CJK, and
+  placeholder fonts. No scene shows joined Arabic letters, Devanagari clusters,
+  or CJK text.
+
+## Wave 2B devtools
+
+`crates/gpui_devtools` is the fork's own, with no upstream counterpart. Nothing
+depends on it, and it adds only itself to `Cargo.lock`. Its
+[README](crates/gpui_devtools/README.md) describes the rules, flags, and
+methods. Without its `test-support` feature it depends on no GPUI crate.
+
+### Changes to `gpui`
+
+All of these need `test-support` or the `devtools` feature. A release build
+without either has neither the methods nor the state behind them.
+
+- `Window::rendered_texts` returns the text of the last frame: each shaped line
+  with its font size, the painted bounds of its rows, and its clip. It is
+  recorded only while `Window::set_a11y_inspected` is on. A bare `LineLayout` has
+  no string, so it is left out.
+- `Scene::non_finite_bounds` lists primitives painted at a position or size that
+  is not finite. Most of them are culled, so the scene does not show them.
+- `Window::rendered_frame_id` identifies the last frame.
+- `Window::reserve_frame_statistics` makes room in the profiler's histograms of
+  one window for frames of up to an hour. They otherwise grow with the slowest
+  frame so far, which would make allocation counts depend on time.
+  `App::reserve_all_window_frame_statistics` does so for all open windows in one
+  pass that runs no effects. Without the `profiler` feature both do nothing.
+- `Window::perform_a11y_action` acts on a node as assistive technology would.
+- `HeadlessAppContext::test_window`, with `test-support` only, returns the test
+  window behind a handle, to resize it or change its appearance.
+
+### What the crate does
+
+- `FrameLinter` has 15 rules over the accessibility tree, scene, hitboxes,
+  text, and pixels of a frame. `LowContrast` measures rendered pixels, not
+  declared colors. A rule that could not run is reported as skipped.
+- `FrameTape` and `CountingAlloc` hold frames to an allocation budget.
+  `Host::record` reserves the frame statistics of the windows that are open when
+  a step begins, not those of a window that the step opens.
+- `FractionalTextSystem` measures text without fonts, in exact fractions.
+- `Harness` adds the `--gpui-*` flags to an app. It runs on `TestPlatform` with
+  a virtual clock, never changes the environment, and closes its windows on
+  success and on failure.
+- The inspector's socket gets mode 0600 before it is bound, so its file never
+  has another mode. Its path is opened with `RESOLVE_NO_SYMLINKS`. The socket is
+  bound in a new directory with mode 0700. It moves to its path once a connection
+  to the file has arrived at the listener, so no other socket is taken for it. On
+  exit the file is first moved to such a directory, and only removed if it is the
+  one that was bound. Both moves need `RENAME_NOREPLACE`. This assumes that no
+  other process of the same user changes the private directory between the check
+  and the rename or unlink. A kill, or an ordinary error after the bind, can
+  leave a `.gpui-inspect-*` directory behind.
+
+### Known limits
+
+- The tools drive windows of the test platform. They do not attach to a window
+  on a real display.
+
+## Wave 3A memory reclamation
+
+A window's buffers grow to the largest frame it ever drew and used to stay that
+large. They now shrink while the window rests. This adds no dependency.
+
+### When a window trims
+
+`crates/gpui/src/rest.rs` decides, without reading a clock:
+
+| State | Entered | Keeps |
+| --- | --- | --- |
+| `Active` | the window draws | everything |
+| `VisibleIdle` | 10 seconds without a frame | what recent frames needed |
+| `Hidden` | the platform hides the window, or opens it hidden | after 1 second, what the last frame needed |
+| `Pressure` | the platform warned of low memory 1 second ago | what the last frame needed |
+
+A window trims once at each level until it draws again, and waits 30 seconds
+before it repeats one. "Recent" is a high-water mark that falls by a sixteenth
+with each frame. A visible window that keeps drawing trims only under pressure.
+A warning stays in force until the full trim it asks for, also if that has to
+wait out the 30 seconds. Nothing checks whether memory is still low by then.
+
+`crates/gpui/src/app/memory.rs` has one timer for all windows. Each time it runs,
+it trims every window that is due and then the arenas once, in one app update,
+at most ten times a second. If the app is in use just then, it tries again a
+second later. A window that keeps drawing allocates nothing more in its frames.
+The timer itself allocates each time it is set, about every 10 seconds for such
+a window, and an app whose windows all rest has none.
+
+### What it trims
+
+- The lists of a frame and its scene, and the renderer's staging buffer and path
+  lists. Each shrinks only if it holds more than twice what is kept and more
+  than 4 KiB. A window has two frames that take turns, and a full trim sizes both
+  by the one on screen.
+- The arenas for elements and events. They drop every chunk past those kept.
+- The GPU instance buffer, to the next power of two, so it can halve, but not
+  below 2 MiB. It grows up to 256 MiB. A frame that outgrows it halfway counts
+  with all of its bytes.
+- Glyph and SVG tiles of the atlas. A window stamps the tiles it shows every 64
+  draws and before a trim. An idle trim removes those last stamped more than 256
+  draws ago. As stamps are samples, a tile may have been on screen up to 63 draws
+  after its last one. A full trim removes all that are not on screen. If a glyph
+  goes, the atlas generation changes, so cached glyph runs and replayed views are
+  built again. Images stay, because the window already limits those.
+- The heap of glibc, with `malloc_trim(0)` on a background thread, 2 seconds after
+  the job is queued. A warning queues it before the windows trim, so it can run 1
+  second after their trims. One job covers all trims until it runs, and it checks
+  when it runs that the last one started at least 30 seconds ago. Other
+  allocators are left alone.
+
+### Low memory on Linux
+
+`App::on_memory_warning` now works on Linux. A thread of its own, in
+`crates/gpui_platform_linux/src/linux/memory_pressure.rs`, uses the first of
+these that works:
+
+1. A trigger on `/proc/pressure/memory`: tasks waited for memory for 200 ms
+   within 2 seconds. The kernel wakes the thread, so it never wakes on its own.
+   Linux 6.4 and later allow this without privileges.
+2. The averages in that file, every 10 seconds: 10% for `some`, 5% for `full`.
+3. `MemAvailable` in `/proc/meminfo`, every 10 seconds: 5% of `MemTotal`.
+
+If the app's cgroup v2 has a limit in `memory.high` or `memory.max`, its
+`memory.pressure` is watched the same way. Without a trigger, it also has to use
+90% of the limit. Files that are missing, unreadable, or malformed count as no
+pressure, with one exception: a cgroup that uses 90% of its limit counts as low
+if its `memory.pressure` can't be read. When a cgroup is removed, its trigger
+reports an error together with an event. That is no warning: only this trigger is
+dropped, and the one for the system stays. While memory stays low, a warning
+comes at most every 10 seconds. Windows trim after the app's own observers ran.
+
+### Turning it off
+
+`GPUI_DISABLE_MEMORY_RECLAIM=1` in the environment stops all trims, to find out
+whether one causes a problem. Unset, empty, and `0` leave them on. It is read
+once, when the app starts. The app's `on_memory_warning` observers are still
+called. At the `debug` level, `gpui` logs each trim with its state.
+
+### Arena
+
+`Arena::force_clear` allocated 24 bytes at the end of each app update. It now
+makes a new validity flag only if an `ArenaBox` outlived the clear. An idle
+window allocates nothing, and the devtools tests hold it to that.
+
+### Known limits
+
+- The layout engine, the text layout cache, tab stops, and images that are off
+  screen (up to 64 MiB per window) are not trimmed.
+- Limits of a parent cgroup are not read. The kernel's stall information for the
+  whole system still covers them in part.
+- The monitor does not notice a cgroup limit that is set after the app started,
+  or another cgroup that the app is moved to.
+- Without a trigger the monitor wakes every 10 seconds, also when the trims are
+  turned off.
+
+## Wave 3B partial presents, compact glyphs, and shared pipelines
+
+Three changes to `crates/gpui_renderer_wgpu`, and a call to it from the Linux windows
+that lose their contents. What a window shows stays the same, pixel for pixel. This
+adds no dependency.
+
+### Partial damage on present
+
+A present now tells the compositor which parts of the window changed, through
+`Queue::present_with_damage` of wgpu. The window is still drawn as a whole.
+`src/damage.rs` compares the primitives of each frame with those of the last one:
+
+- A primitive is known by a fingerprint, a 64-bit hash of everything that decides its
+  pixels. `CommonOrder` finds a drawing order that both frames share, and what is in it
+  counts as unchanged. The areas of all other primitives, old and new, are damaged, so
+  an element that is inserted, removed, or moved in front of others does not damage the
+  rest.
+- The shared order is not always the longest one. Primitives with the same fingerprint
+  are paired in the order they come, and the longest order among these pairs is taken.
+  If the same primitive is drawn several times, more can be damaged than what changed.
+- An area is the bounds within the content mask, one pixel wider on each side for
+  antialiasing. The bounds of a shadow include how far its blur reaches. Those of a
+  transformed sprite come from its four corners, computed as in the shader. If a corner
+  is not finite, or a term of it is so large (2^20 pixels) that rounding could matter,
+  the sprite counts as covering the whole window.
+- A sprite is also damaged if its atlas tile is uploaded again, because a new image
+  can take the place of a removed one. The uploads are in a hash map with an entry for
+  each texture, so this takes one lookup for each upload and each sprite. It is skipped
+  if the whole window is damaged anyway.
+- At most 8 rectangles are reported. Those that touch are joined, and so are the
+  closest ones if there are more.
+- Everything is damaged in the first frame, after the surface is configured or
+  replaced, at a new size, after a change of the atlas generation or a released atlas
+  texture, and if more than 60% of the window changed. A new alpha mode configures
+  the surface. A new scale moves most primitives.
+- Everything is also damaged when a window may have lost what it showed.
+  `WgpuRenderer::invalidate_damage` does that. An X11 window calls it for each `Expose`
+  and when it is shown again, because an X server drops the contents of an unmapped
+  window and Mesa copies only the damaged part of a present. A hidden window keeps this
+  until its next frame. A Wayland window calls it when it is no longer suspended.
+- A frame that ran into a GPU error counts as presented, but it can have shown anything.
+  The next frame finds the error and damages everything.
+- Damage adds up over frames that are not presented, until a present works.
+
+This needs Vulkan with `VK_KHR_incremental_present`. Elsewhere nothing is compared,
+and presents stay whole. `GPUI_DISABLE_PARTIAL_DAMAGE=1` in the environment turns it
+off, to find out whether it causes a problem. Unset, empty, and `0` leave it on. Each
+window reads it when its renderer is created.
+
+### Compact glyphs
+
+A `MonochromeSprite` is 112 bytes, and a frame of text has thousands. Most of them are
+now uploaded as 24-byte instances: a position, a size, a place in the atlas, and the
+index of a 32-byte style with the color and content mask. `src/compact_sprites.rs`
+packs each batch as a whole, so there are as many draws as before. A batch stays as it
+is if it has more than 64 styles, a sprite with a transformation, or one whose size is
+not a whole number of pixels. So do all batches without storage buffers. The compact
+vertex shader expands an instance to a full sprite and then runs the same code.
+
+A frame of 5,000 glyphs in 8 colors uploads 120,576 bytes instead of 560,336.
+
+### Shared pipelines
+
+`WgpuContext` keeps the pipelines of its device, one set for each target format,
+alpha mode, and sample count, and for the depth prepass of tests. All windows of a
+context use them, so a second window compiles nothing, and neither does one that
+becomes transparent and opaque again. The pipeline for subpixel text is still built by
+the first frame that needs it, once for all windows, and sets that differ only in the
+alpha mode share it. The device keeps its sets until the context and every renderer on
+it are gone. A context that replaces a lost device starts with none.
+
+### Known limits
+
+- Subpixel sprites, the text of opaque windows on a display with subpixel order, are
+  not packed.
+- Comparing frames takes CPU time for each primitive: 0.06 ms for 5,000 glyphs where one
+  highlight changed, and 0.22 ms where every glyph moved. Packing 5,000 glyphs takes
+  about 0.04 ms.
+
+## Wave 3B-2 notification thread and backdrop blur
+
+Two changes: Linux notifications can be replaced and dismissed, and an element can blur
+what is behind it. `Cargo.lock` and the dependency trees stay the same.
+
+### One notification thread
+
+`crates/gpui_platform_linux/src/linux/system_notifications` used to start a thread and
+open a D-Bus connection for every notification, and each thread waited until its
+notification was gone. `dismiss` did nothing. Now one thread with one connection serves
+them all:
+
+- The first notification starts the thread, `gpui-notify`. Until then there is neither a
+  thread nor a connection, and `dismiss` starts nothing.
+- The thread remembers which id the server gave to each tag. A tag that is shown again
+  passes that id as `replaces_id`, and `dismiss` passes it to `CloseNotification`.
+- It forgets a notification when `NotificationClosed` arrives, when it is dismissed, when
+  the server leaves the bus, and when 128 newer ones are known. An id only counts together
+  with the unique bus name of its server, since a restarted server gives out the same
+  numbers. A call with an id goes to that name, so it never reaches another server. If the
+  server is gone, a notification is shown again as a new one, and a dismissal is dropped.
+- The key of a button has the number of the notification in it. A late click on a
+  notification that was replaced is never taken for a button of the new one.
+- The `desktop-entry` hint is the identifier from `App::set_app_identity`, without
+  `.desktop`. The `activation-token` hint is the token the app was started with, until a
+  window has used it. Both are left out if there is none.
+- The app never waits for the bus. Up to 64 commands wait in a channel. If the server is
+  stuck and the channel is full, further ones are dropped with a warning.
+- A command may take 10 seconds, with all that it needs: to connect, to subscribe, to send,
+  and to get the answer. After that the connection is closed, since a part of a message may
+  have been sent. The next notification makes a new one, as it does after the bus was lost.
+  What was shown over the old connection can't be replaced or dismissed any more. Without a
+  bus, each notification logs a warning.
+- The thread opens the Unix socket of the bus itself and never blocks in `connect`. While the
+  queue of the bus is full, it tries again every 20 ms until the command is out of time. The
+  `connect` of `zbus` blocks a thread of a pool, which would stay there with its socket.
+- When the platform is dropped, the thread has 1 second to finish what it was sent. Then it
+  ends, whatever the bus does. Nothing joins it, so quitting never waits for a bus.
+- The connection has one stream for everything that arrives, and asks for signals with
+  `AddMatch` itself. The `MessageStream::for_match_rule` of `zbus` 5.19 leaves a task to the
+  connection when it is dropped. Without an executor thread nothing runs that task, and it
+  would keep the socket open.
+
+It uses the `zbus` that `ashpd` brings. The notification worker replaced
+`notify-rust`, which has been removed from the manifests and lockfile.
+
+### Backdrop blur
+
+`Styled::backdrop_blur(radius)` blurs everything painted before the element within its
+rounded bounds, like `backdrop-filter: blur()` in CSS. `Window::paint_backdrop_blur` does
+it for custom painting. What is painted later, such as the background, border, and content
+of the element, stays sharp on top. The radius is the standard deviation, and at most
+256 device pixels.
+
+`BackdropBlur` is a primitive of the scene:
+
+- It is ordered after everything it can read, and so is what overlaps it later. Batches are
+  not merged across it.
+- `BackdropBlurKernel` turns the radius into 1 to 8 levels and a distance between samples.
+  Its `reach` says how far away content can be and still matter.
+
+`src/wgpu_renderer/backdrop_blur.rs` draws it with a dual filter. The area around the blur,
+clamped to the window, is halved in size once for each level with 13 samples a pixel, and
+doubled as often with 9. The largest difference from a true Gaussian at a sharp edge is
+0.034 of its height, at a radius of 12.7. This was measured for radii from 1.5 to 24 pixels
+in steps of 0.1, and not for larger ones.
+
+- A pass cannot read what it draws into. A frame that shows a blur is therefore drawn into
+  a texture that is copied to the window at the end. Each blur ends the pass, filters, and
+  begins another one.
+- The result replaces what is behind it within the corners and the content mask. It
+  replaces alpha too, so a translucent window stays right.
+- The levels are textures with sides of a power of two. All blurs of a frame share them.
+  What a blur looks like does not depend on their size.
+- Nothing exists before the first blur: no pipeline, texture, buffer, or shader module. The
+  first frame without a visible blur lets go of the textures, and so do every trim of
+  Wave 3A and a new window size. The pipelines stay, shared by all windows of the device.
+- The shader is compiled to SPIR-V in `build.rs` like the others. OpenGL gets the WGSL.
+- The opaque quad prepass is only compiled for tests on Linux. A frame that shows a blur is
+  drawn without it, because the depth target does not outlive a pass.
+
+Partial damage follows blurs. If something changes within reach of an unchanged blur that
+is drawn after it, the part of the blur that shows the change is damaged as well, and so on
+for a blur over that one. This covers new atlas uploads too. A change that is out of reach,
+or in front of the blur, does not damage it. The changes are followed once through the frame
+in drawing order, as at most 8 rectangles, so each blur takes the same small time however
+much changed and however many blurs there are. A blur that is not drawn takes none.
+
+### Known limits
+
+- Each blur adds 2 render passes for each of its levels, so at most 16: up to 15 that filter
+  and one that continues the frame. A frame with any blur also ends with one full copy. That
+  makes 1 pass without a blur, 18 with one of the largest radius, and 34 with two. This was
+  not measured on a hardware GPU.
+- The blur sees only this window. What is behind a window is up to the compositor, see
+  `WindowBackgroundAppearance::Blurred`.
+- Only the wgpu renderer draws it. Others leave the content sharp.
+- An element's own shadow is painted after its blur, so it is not blurred.
+- Whether a notification server uses the hints is up to the server.

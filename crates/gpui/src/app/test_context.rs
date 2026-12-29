@@ -5,9 +5,8 @@ use crate::{
     InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
     SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility, app::GpuiMode,
-    window::ElementArenaScope,
+    TestPlatform, TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle,
+    WindowOptions, WindowVisibility, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -245,6 +244,44 @@ impl TestAppContext {
     /// Makes subsequent idle sleep prevention acquisitions fail or succeed.
     pub fn set_idle_sleep_prevention_fails(&self, fails: bool) {
         self.test_platform.set_idle_sleep_prevention_fails(fails);
+    }
+
+    /// Makes the next credential write fail with `error`. The stored credentials do not change.
+    ///
+    /// Each call queues one failure. Writes succeed again once the queue is empty.
+    pub fn fail_next_credentials_write(&self, error: anyhow::Error) {
+        self.test_platform
+            .credentials
+            .borrow_mut()
+            .write_errors
+            .push_back(error);
+    }
+
+    /// Makes the next credential read fail with `error`.
+    ///
+    /// Each call queues one failure. Reads succeed again once the queue is empty.
+    pub fn fail_next_credentials_read(&self, error: anyhow::Error) {
+        self.test_platform
+            .credentials
+            .borrow_mut()
+            .read_errors
+            .push_back(error);
+    }
+
+    /// Makes the next credential deletion fail with `error`. The stored credentials do not change.
+    ///
+    /// Each call queues one failure. Deletions succeed again once the queue is empty.
+    pub fn fail_next_credentials_delete(&self, error: anyhow::Error) {
+        self.test_platform
+            .credentials
+            .borrow_mut()
+            .delete_errors
+            .push_back(error);
+    }
+
+    /// Removes all stored credentials and all queued credential failures.
+    pub fn reset_credentials(&self) {
+        self.test_platform.credentials.take();
     }
 
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
@@ -596,12 +633,6 @@ impl TestAppContext {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.test_platform.expect_restart.borrow_mut().replace(tx);
         rx
-    }
-
-    /// Causes the given sources to be returned if the application queries for screen
-    /// capture sources.
-    pub fn set_screen_capture_sources(&self, sources: Vec<TestScreenCaptureSource>) {
-        self.test_platform.set_screen_capture_sources(sources);
     }
 
     /// Returns all windows open in the test.
@@ -1151,7 +1182,7 @@ impl VisualTestContext {
             window.refresh();
 
             drop(element);
-            arena_scope.exit(&cx.element_arena).clear(cx);
+            drop(arena_scope);
 
             (request_layout_state, prepaint_state)
         })
@@ -1388,12 +1419,164 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::Arc;
+
+    async fn read(cx: &TestAppContext, url: &str) -> Option<(String, Vec<u8>)> {
+        cx.update(|cx| cx.read_credentials(url)).await.unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_windows_report_the_title_they_were_given(cx: &mut TestAppContext) {
+        let options = crate::WindowOptions {
+            titlebar: Some(crate::TitlebarOptions {
+                title: Some("Initial".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(options, |_, cx| {
+                    crate::AppContext::new(cx, |_| crate::Empty)
+                })
+            })
+            .await
+            .unwrap();
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.window_title(), "Initial");
+                for title in ["caf\u{e9} \u{1f980}", ""] {
+                    window.set_window_title(title);
+                    assert_eq!(window.window_title(), title);
+                }
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_credentials_round_trip_overwrite_and_delete(cx: &mut TestAppContext) {
+        assert_eq!(read(cx, "https://a.test").await, None);
+
+        cx.update(|cx| cx.write_credentials("https://a.test", "ada", b"one"))
+            .await
+            .unwrap();
+        cx.update(|cx| cx.write_credentials("https://b.test", "bob", b"\0\xff"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(cx, "https://a.test").await,
+            Some(("ada".into(), b"one".to_vec()))
+        );
+        assert_eq!(
+            read(cx, "https://b.test").await,
+            Some(("bob".into(), b"\0\xff".to_vec()))
+        );
+
+        cx.update(|cx| cx.write_credentials("https://a.test", "eve", b"two"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(cx, "https://a.test").await,
+            Some(("eve".into(), b"two".to_vec()))
+        );
+
+        cx.update(|cx| cx.delete_credentials("https://a.test"))
+            .await
+            .unwrap();
+        cx.update(|cx| cx.delete_credentials("https://missing.test"))
+            .await
+            .unwrap();
+        assert_eq!(read(cx, "https://a.test").await, None);
+        assert_eq!(
+            read(cx, "https://b.test").await,
+            Some(("bob".into(), b"\0\xff".to_vec()))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_credentials_are_isolated_per_app(cx: &mut TestAppContext) {
+        let other = cx.new_app();
+        cx.update(|cx| cx.write_credentials("https://a.test", "ada", b"one"))
+            .await
+            .unwrap();
+        assert_eq!(read(&other, "https://a.test").await, None);
+
+        other
+            .update(|cx| cx.write_credentials("https://a.test", "bob", b"two"))
+            .await
+            .unwrap();
+        other.reset_credentials();
+        assert_eq!(read(&other, "https://a.test").await, None);
+        assert_eq!(
+            read(cx, "https://a.test").await,
+            Some(("ada".into(), b"one".to_vec()))
+        );
+        other.quit();
+    }
+
+    #[gpui::test]
+    async fn test_credential_failures_are_one_shot(cx: &mut TestAppContext) {
+        let url = "https://a.test";
+        cx.update(|cx| cx.write_credentials(url, "ada", b"one"))
+            .await
+            .unwrap();
+
+        cx.fail_next_credentials_write(anyhow::anyhow!("write failed"));
+        let error = cx
+            .update(|cx| cx.write_credentials(url, "eve", b"two"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "write failed");
+        assert_eq!(
+            read(cx, url).await,
+            Some(("ada".into(), b"one".to_vec())),
+            "a failed write keeps the stored entry"
+        );
+
+        cx.fail_next_credentials_read(anyhow::anyhow!("first read failed"));
+        cx.fail_next_credentials_read(anyhow::anyhow!("second read failed"));
+        for message in ["first read failed", "second read failed"] {
+            let error = cx.update(|cx| cx.read_credentials(url)).await.unwrap_err();
+            assert_eq!(error.to_string(), message);
+        }
+        assert!(read(cx, url).await.is_some());
+
+        cx.fail_next_credentials_delete(anyhow::anyhow!("delete failed"));
+        let error = cx
+            .update(|cx| cx.delete_credentials(url))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "delete failed");
+        assert!(
+            read(cx, url).await.is_some(),
+            "a failed deletion keeps the stored entry"
+        );
+        cx.update(|cx| cx.delete_credentials(url)).await.unwrap();
+        assert_eq!(read(cx, url).await, None);
+    }
+
+    #[gpui::test]
+    async fn test_reset_credentials_clears_entries_and_failures(cx: &mut TestAppContext) {
+        let url = "https://a.test";
+        cx.update(|cx| cx.write_credentials(url, "ada", b"one"))
+            .await
+            .unwrap();
+        cx.fail_next_credentials_write(anyhow::anyhow!("write failed"));
+        cx.fail_next_credentials_read(anyhow::anyhow!("read failed"));
+        cx.fail_next_credentials_delete(anyhow::anyhow!("delete failed"));
+
+        cx.reset_credentials();
+        assert_eq!(read(cx, url).await, None);
+        cx.update(|cx| cx.delete_credentials(url)).await.unwrap();
+        cx.update(|cx| cx.write_credentials(url, "bob", b"two"))
+            .await
+            .unwrap();
+        assert_eq!(read(cx, url).await, Some(("bob".into(), b"two".to_vec())));
+    }
 
     struct FeedbackRenderer {
         fails: Rc<Cell<bool>>,
         calls: Rc<Cell<usize>>,
-        atlas: Arc<HeadlessAtlas>,
+        atlas: Rc<HeadlessAtlas>,
     }
 
     impl PlatformHeadlessRenderer for FeedbackRenderer {
@@ -1401,7 +1584,7 @@ mod tests {
             &mut self,
             _: &Scene,
             _: Size<DevicePixels>,
-        ) -> anyhow::Result<image::RgbaImage> {
+        ) -> anyhow::Result<crate::BgraImage> {
             anyhow::bail!("feedback regression must use actual submission, not image capture")
         }
 
@@ -1411,7 +1594,7 @@ mod tests {
             Ok(())
         }
 
-        fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
             self.atlas.clone()
         }
     }
@@ -1429,7 +1612,7 @@ mod tests {
                 let renderer: Box<dyn PlatformHeadlessRenderer> = Box::new(FeedbackRenderer {
                     fails: fails.clone(),
                     calls: calls.clone(),
-                    atlas: Arc::new(HeadlessAtlas::default()),
+                    atlas: Rc::new(HeadlessAtlas::default()),
                 });
                 Ok(Some(renderer))
             })),

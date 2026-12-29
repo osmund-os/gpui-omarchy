@@ -74,6 +74,8 @@ pub(crate) enum PipelineKind {
     Base { premultiplied_alpha: bool },
     /// Subpixel text, which is built when a scene first draws it.
     Subpixel,
+    /// Backdrop blurs, which are built when a scene first draws one.
+    BackdropBlur,
 }
 
 impl PipelineVariant {
@@ -106,6 +108,7 @@ impl PipelineVariant {
                 premultiplied_alpha: true,
             } => 1,
             PipelineKind::Subpixel => 2,
+            PipelineKind::BackdropBlur => 3,
         };
         Some(1 << (kind * 4 + format * 2 + u32::from(self.depth_prepass)))
     }
@@ -556,9 +559,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_second_launch_hits_the_cache_the_first_one_saved() -> anyhow::Result<()> {
-        use crate::wgpu_renderer::{PrewarmedPipelines, create_storage_shader_module};
+        use crate::wgpu_renderer::SharedPipelines;
 
-        let (context, _) = crate::WgpuContext::new_headless()?;
+        let (context, _) = crate::WgpuContext::new_headless(crate::HeadlessBackend::Auto)?;
         let device = &context.device;
         if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return Ok(());
@@ -573,11 +576,10 @@ mod tests {
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
         let base = PipelineVariant::base(format, alpha_mode, false);
-        let shader = create_storage_shader_module(device);
         let launch = || {
             let cache = DiskPipelineCache::load_from(device, Some(path.clone()));
             let hit = cache.holds(base);
-            PrewarmedPipelines::build(device, &shader, Some(&cache), format, alpha_mode);
+            SharedPipelines::new(Arc::clone(device), false, Some(Arc::clone(&cache))).prewarm();
             let saves = cache.variants.unsaved.load(Ordering::Acquire);
             cache.save_if_grown_async();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -614,6 +616,7 @@ mod tests {
                         premultiplied_alpha: true,
                     },
                     PipelineKind::Subpixel,
+                    PipelineKind::BackdropBlur,
                 ] {
                     let variant = PipelineVariant {
                         target_format,

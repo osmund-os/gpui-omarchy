@@ -200,12 +200,16 @@ fn write_string(item: &ClipboardString) -> Result<()> {
 }
 
 fn write_image(item: &Image) -> Result<()> {
-    let native_format = match item.format {
-        ImageFormat::Svg => Some(*CLIPBOARD_SVG_FORMAT),
-        ImageFormat::Gif => Some(*CLIPBOARD_GIF_FORMAT),
-        ImageFormat::Png => Some(*CLIPBOARD_PNG_FORMAT),
-        ImageFormat::Jpeg => Some(*CLIPBOARD_JPG_FORMAT),
-        _ => None,
+    let native_format = if item.format == ImageFormat::Svg {
+        Some(*CLIPBOARD_SVG_FORMAT)
+    } else if item.format == ImageFormat::Gif {
+        Some(*CLIPBOARD_GIF_FORMAT)
+    } else if item.format == ImageFormat::Png {
+        Some(*CLIPBOARD_PNG_FORMAT)
+    } else if item.format == ImageFormat::Jpeg {
+        Some(*CLIPBOARD_JPG_FORMAT)
+    } else {
+        None
     };
     if let Some(format) = native_format {
         set_clipboard_bytes(item.bytes(), format)?;
@@ -214,14 +218,14 @@ fn write_image(item: &Image) -> Result<()> {
     // Also provide a PNG copy for broad compatibility.
     // SVG can't be rasterized by the image crate, so skip it.
     if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
-        if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
+        if let Some(png_bytes) = convert_to_png(item.bytes(), &item.format) {
             set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
     }
     Ok(())
 }
 
-fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
+fn convert_to_png(bytes: &[u8], format: &ImageFormat) -> Option<Vec<u8>> {
     let img_format = gpui_to_image_format(format)?;
     let image = image::load_from_memory_with_format(bytes, img_format)
         .map_err(|e| log::warn!("Failed to decode image for PNG conversion: {e}"))
@@ -256,7 +260,7 @@ fn read_image(format: u32) -> Option<ClipboardEntry> {
     let (bytes, image_format) = if format == CF_DIB.0 as u32 {
         (convert_dib_to_bmp(locked.as_bytes())?, ImageFormat::Bmp)
     } else {
-        let image_format = *IMAGE_FORMATS_MAP.get(&format)?;
+        let image_format = IMAGE_FORMATS_MAP.get(&format)?.clone();
         (locked.as_bytes().to_vec(), image_format)
     };
     let id = hash(&bytes);
@@ -328,18 +332,22 @@ fn log_unsupported_clipboard_formats() {
     }
 }
 
-fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
-    match value {
-        ImageFormat::Png => Some(image::ImageFormat::Png),
-        ImageFormat::Jpeg => Some(image::ImageFormat::Jpeg),
-        ImageFormat::Webp => Some(image::ImageFormat::WebP),
-        ImageFormat::Gif => Some(image::ImageFormat::Gif),
-        ImageFormat::Bmp => Some(image::ImageFormat::Bmp),
-        ImageFormat::Tiff => Some(image::ImageFormat::Tiff),
-        other => {
-            log::warn!("No image crate equivalent for format: {other:?}");
-            None
-        }
+fn gpui_to_image_format(value: &ImageFormat) -> Option<image::ImageFormat> {
+    if *value == ImageFormat::Png {
+        Some(image::ImageFormat::Png)
+    } else if *value == ImageFormat::Jpeg {
+        Some(image::ImageFormat::Jpeg)
+    } else if *value == ImageFormat::Webp {
+        Some(image::ImageFormat::WebP)
+    } else if *value == ImageFormat::Gif {
+        Some(image::ImageFormat::Gif)
+    } else if *value == ImageFormat::Bmp {
+        Some(image::ImageFormat::Bmp)
+    } else if *value == ImageFormat::Tiff {
+        Some(image::ImageFormat::Tiff)
+    } else {
+        log::warn!("No image crate equivalent for format: {value:?}");
+        None
     }
 }
 

@@ -16,9 +16,9 @@ use hdrhistogram::Histogram;
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
     Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats,
-    GpuStatsUnsupported, Pixels, Platform, PlatformHeadlessRenderer, PlatformTextSystem, Render,
-    Reservation, Size, SvgRenderer, Task, TestPlatform, ThreadedDispatcher, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    GpuStatsUnsupported, Pixels, Platform, PlatformTextSystem, Render, Reservation, Size,
+    SvgRenderer, Task, TestPlatform, ThreadedDispatcher, VisualContext, Window, WindowBounds,
+    WindowHandle, WindowOptions,
     app::GpuiBorrow,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -46,9 +46,7 @@ use crate::{
 /// a headless renderer (Metal), so GPU submission is excluded from benchmark
 /// measurements on other platforms.
 pub fn bench_platform(
-    headless_renderer_factory: Option<
-        Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
-    >,
+    headless_renderer_factory: Option<crate::HeadlessRendererFactory>,
     text_system: Arc<dyn PlatformTextSystem>,
 ) -> Rc<dyn Platform> {
     thread_local! {
@@ -654,6 +652,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let http_client: Arc<dyn http_client::HttpClient> =
             Arc::new(http_client::BlockedHttpClient::new());
         let app = App::new_app(platform, asset_source, http_client);
+        // A trim between two samples would count towards the next one.
+        app.borrow_mut().reclaims_memory = false;
 
         Self {
             app,
@@ -699,7 +699,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
         let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
         let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.svg_renderer =
+            SvgRenderer::with_text_system(asset_source.clone(), app.text_system().clone());
         app.asset_source = asset_source;
     }
 
@@ -1043,7 +1044,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         .get(window.window_id())
                         .and_then(Option::as_deref)
                         .expect("renderer session window must remain open");
-                    !window.invalidator.is_dirty() && !window.needs_present.get()
+                    !window.invalidator.is_dirty() && !window.needs_present.get().is_pending()
                 };
                 let dispatch_frames = |cx: &Self| {
                     check_deadline();
@@ -1522,6 +1523,7 @@ mod tests {
     use std::{rc::Rc, sync::Arc};
 
     use super::*;
+    use crate::PlatformHeadlessRenderer;
     use crate::profiler::journal::install_test_foreground_journal;
 
     /// Runs `benchmark` under a wall-time primary with a fake counter as the
@@ -1730,8 +1732,14 @@ mod tests {
         );
     }
 
+    fn blank_image(size: crate::Size<crate::DevicePixels>) -> Result<crate::BgraImage> {
+        let width = size.width.0.max(1) as u32;
+        let height = size.height.0.max(1) as u32;
+        crate::BgraImage::from_bgra(width, height, vec![0; width as usize * height as usize * 4])
+    }
+
     struct RecordingRenderer {
-        atlas: Arc<dyn crate::PlatformAtlas>,
+        atlas: Rc<dyn crate::PlatformAtlas>,
         next_frame_ms: u64,
         frame_times: Vec<Duration>,
         vertex_invocations: Vec<u64>,
@@ -1741,7 +1749,7 @@ mod tests {
     impl RecordingRenderer {
         fn new(first_frame_ms: u64) -> Self {
             Self {
-                atlas: Arc::new(crate::HeadlessAtlas::default()),
+                atlas: Rc::new(crate::HeadlessAtlas::default()),
                 next_frame_ms: first_frame_ms,
                 frame_times: Vec::new(),
                 vertex_invocations: Vec::new(),
@@ -1755,11 +1763,8 @@ mod tests {
             &mut self,
             _scene: &crate::Scene,
             size: crate::Size<crate::DevicePixels>,
-        ) -> Result<image::RgbaImage> {
-            Ok(image::RgbaImage::new(
-                size.width.0.max(1) as u32,
-                size.height.0.max(1) as u32,
-            ))
+        ) -> Result<crate::BgraImage> {
+            blank_image(size)
         }
 
         fn render_scene(
@@ -1775,7 +1780,7 @@ mod tests {
             Ok(())
         }
 
-        fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+        fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
             self.atlas.clone()
         }
 
@@ -1914,7 +1919,7 @@ mod tests {
     #[test]
     fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
         struct UnsupportedRenderer {
-            atlas: Arc<dyn crate::PlatformAtlas>,
+            atlas: Rc<dyn crate::PlatformAtlas>,
         }
 
         impl PlatformHeadlessRenderer for UnsupportedRenderer {
@@ -1922,11 +1927,8 @@ mod tests {
                 &mut self,
                 _scene: &crate::Scene,
                 size: crate::Size<crate::DevicePixels>,
-            ) -> Result<image::RgbaImage> {
-                Ok(image::RgbaImage::new(
-                    size.width.0.max(1) as u32,
-                    size.height.0.max(1) as u32,
-                ))
+            ) -> Result<crate::BgraImage> {
+                blank_image(size)
             }
 
             fn render_scene(
@@ -1937,7 +1939,7 @@ mod tests {
                 Ok(())
             }
 
-            fn sprite_atlas(&self) -> Arc<dyn crate::PlatformAtlas> {
+            fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
                 self.atlas.clone()
             }
         }
@@ -1945,7 +1947,7 @@ mod tests {
         let platform = bench_platform(
             Some(Box::new(|| {
                 Ok(Some(Box::new(UnsupportedRenderer {
-                    atlas: Arc::new(crate::HeadlessAtlas::default()),
+                    atlas: Rc::new(crate::HeadlessAtlas::default()),
                 })))
             })),
             Arc::new(crate::NoopTextSystem::new()),

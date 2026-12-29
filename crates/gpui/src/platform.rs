@@ -1,4 +1,5 @@
 mod app_menu;
+mod headless;
 mod keyboard;
 mod keystroke;
 mod platform_info;
@@ -16,34 +17,19 @@ mod threaded_dispatcher;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod test;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
-#[cfg(all(
-    feature = "screen-capture",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd",)
-))]
-pub mod scap_screen_capture;
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    feature = "screen-capture"
-))]
-pub(crate) type PlatformScreenCaptureFrame = scap::frame::Frame;
-#[cfg(not(feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame = ();
-#[cfg(all(target_os = "macos", feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame =
-    objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
-
+#[cfg(any(test, feature = "headless-renderer"))]
+use crate::BgraImage;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
-    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageSource,
-    Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority,
-    RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
-    hash, point, px, size,
+    FontId, FontMetrics, FontRun, ForegroundExecutor, Global, GlyphId, GpuSpecs, Hsla, ImageFormat,
+    ImageSource, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures, PlatformInput,
+    Point, Priority, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene,
+    ShapedGlyph, ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, TrimLevel,
+    Window, WindowControlArea, hash, point, px, size, trim_buffer,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
@@ -53,19 +39,15 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 pub use gpui_scheduler::RunnableMeta;
 use gpui_util::collections::FxHashMap;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-use image::RgbaImage;
-use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
@@ -74,15 +56,13 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 use strum::EnumIter;
 use uuid::Uuid;
 
 pub use app_menu::*;
+pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;
 
@@ -103,9 +83,9 @@ pub use keystroke::*;
 ///   not reported either.
 /// * Wayland: the `xdg_toplevel` `suspended` state (xdg-shell v6). Compositors
 ///   that don't support it never report `Hidden`.
-/// * X11: mapped state plus `VisibilityNotify`. Compositing window managers
-///   generally never report a window as fully obscured, so covering is only
-///   detected without compositing.
+/// * X11: mapped state, `_NET_WM_STATE_HIDDEN` and `VisibilityNotify`.
+///   Compositing window managers generally never report a window as fully
+///   obscured, so covering is only detected without compositing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowVisibility {
     /// At least part of the window is being presented; frames drawn for it
@@ -178,12 +158,12 @@ pub enum ActivationPolicy {
 pub(crate) use test::*;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
+pub use test::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
 
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test::VisualTestPlatform;
 
 /// Keeps an operating system activity, such as an idle sleep inhibitor, alive until dropped.
@@ -311,7 +291,7 @@ impl GraphicalEnvironment {
 /// A display mode for [`App::request_windowing`] to switch to.
 #[derive(Clone, Debug)]
 pub enum WindowingRequest {
-    /// No display server. Windows lay out and handle input but draw nothing.
+    /// No display server. Windows lay out and run frames but show nothing.
     Headless,
     /// Connected to the display server that the environment names.
     Windowed(GraphicalEnvironment),
@@ -386,7 +366,7 @@ bitflags::bitflags! {
         const WAYLAND = 1 << 0;
         /// Connected to an X server.
         const X11 = 1 << 1;
-        /// No display server. Windows lay out and handle input but draw nothing.
+        /// No display server. Windows lay out and run frames but show nothing.
         const HEADLESS = 1 << 2;
     }
 }
@@ -432,22 +412,6 @@ pub trait Platform: 'static {
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        false
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        let (sources_tx, sources_rx) = oneshot::channel();
-        sources_tx
-            .send(Err(anyhow::anyhow!(
-                "gpui was compiled without the screen-capture feature"
-            )))
-            .ok();
-        sources_rx
     }
 
     fn open_window(
@@ -517,9 +481,9 @@ pub trait Platform: 'static {
     fn on_app_lifecycle(&self, _callback: Box<dyn FnMut(AppLifecyclePhase)>) {}
 
     /// Registers a callback invoked when the OS signals memory pressure
-    /// (iOS `didReceiveMemoryWarning`, Android `onTrimMemory`).
+    /// (iOS `didReceiveMemoryWarning`, Android `onTrimMemory`, Linux pressure stall information).
     ///
-    /// Desktop platforms never invoke this.
+    /// macOS and Windows never invoke this.
     fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
 
     /// The platform's gesture recognition services, if it provides any
@@ -631,6 +595,8 @@ pub trait Platform: 'static {
 
     fn should_auto_hide_scrollbars(&self) -> bool;
 
+    /// Sets the preference order for external encoded clipboard images.
+    fn set_clipboard_image_preferences(&self, _preferences: crate::ClipboardImagePreferences) {}
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
@@ -810,42 +776,6 @@ pub enum ThermalState {
     /// System is critically constrained, minimize all resource usage
     Critical,
 }
-
-/// Metadata for a given [ScreenCaptureSource]
-#[derive(Clone)]
-pub struct SourceMetadata {
-    /// Opaque identifier of this screen.
-    pub id: u64,
-    /// Human-readable label for this source.
-    pub label: Option<SharedString>,
-    /// Whether this source is the main display.
-    pub is_main: Option<bool>,
-    /// Video resolution of this source.
-    pub resolution: Size<DevicePixels>,
-}
-
-/// A source of on-screen video content that can be captured.
-pub trait ScreenCaptureSource {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-
-    /// Start capture video from this source, invoking the given callback
-    /// with each frame.
-    fn stream(
-        &self,
-        foreground_executor: &ForegroundExecutor,
-        frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
-    ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>>;
-}
-
-/// A video stream captured from a screen.
-pub trait ScreenCaptureStream {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-}
-
-/// A frame of video captured from a screen.
-pub struct ScreenCaptureFrame(pub PlatformScreenCaptureFrame);
 
 /// An opaque identifier for a hardware display
 #[derive(PartialEq, Eq, Hash, Copy, Clone)]
@@ -1389,6 +1319,43 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// The result of drawing a platform window.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DrawOutcome {
+    /// The scene was submitted for presentation.
+    Presented,
+    /// The scene remains pending for a later frame request.
+    Deferred,
+}
+
+/// The synchronous result of submitting one scene to a platform window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSubmission {
+    /// The renderer presented, with an optional platform feedback ID.
+    Presented(Option<u64>),
+    /// The renderer did not present the scene.
+    Failed,
+}
+
+impl FrameSubmission {
+    /// Returns whether this scene was presented, independently of feedback.
+    pub fn outcome(self) -> DrawOutcome {
+        match self {
+            Self::Presented(_) => DrawOutcome::Presented,
+            Self::Failed => DrawOutcome::Deferred,
+        }
+    }
+
+    /// Returns the feedback ID when the platform associated one with a present.
+    pub fn receipt(self) -> Option<u64> {
+        match self {
+            Self::Presented(receipt) => receipt,
+            Self::Failed => None,
+        }
+    }
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1483,7 +1450,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_input_with_timestamp(&self, mut callback: Box<TimestampedInputCallback>) {
         self.on_input(Box::new(move |input| callback(input, None)));
     }
-    /// Returns the current frame's target time when the platform supplies one.
+    /// Returns the current frame's target time when the platform supplies one. Outside a frame
+    /// request this must be `None`, or input draws would start animations at an old frame's time.
     fn frame_time(&self) -> Option<Instant> {
         None
     }
@@ -1544,7 +1512,25 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
-    fn draw(&self, scene: &Scene);
+    fn draw(&self, scene: &Scene) -> DrawOutcome;
+    /// Submits a frame and distinguishes failure from a present without feedback.
+    fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
+        if self.frame_feedback_supported() {
+            match self.draw_with_feedback(scene) {
+                Some(id) => FrameSubmission::Presented(Some(id)),
+                None => FrameSubmission::Failed,
+            }
+        } else {
+            match self.draw(scene) {
+                DrawOutcome::Presented => FrameSubmission::Presented(None),
+                DrawOutcome::Deferred => FrameSubmission::Failed,
+            }
+        }
+    }
+    /// Gives back memory of the window's renderer that recent frames didn't need. The next frame
+    /// looks the same.
+    #[doc(hidden)]
+    fn trim_memory(&self, _level: TrimLevel) {}
     /// Whether this window supports successful-submit receipts and per-ID terminal feedback.
     fn frame_feedback_supported(&self) -> bool {
         false
@@ -1569,7 +1555,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     /// Registers the callback invoked when [`Self::presented_frames`] advances.
     fn on_frame_presented(&self, _callback: Box<dyn FnMut()>) {}
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 
     // macOS specific methods
@@ -1710,21 +1696,28 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn render_to_image(&self, _scene: &Scene) -> Result<BgraImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 }
 
+/// Creates a renderer for each headless window as it opens, or `None` to draw nothing.
+#[cfg(any(test, feature = "headless-renderer"))]
+pub type HeadlessRendererFactory = Box<HeadlessRendererFn>;
+
+#[cfg(any(test, feature = "headless-renderer"))]
+pub(crate) type HeadlessRendererFn = dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>;
+
 /// A renderer for headless windows that can produce real rendered output.
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub trait PlatformHeadlessRenderer {
     /// Render a scene and return the result as an RGBA image.
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage>;
+    ) -> Result<BgraImage>;
 
     /// Render a scene to an offscreen target without reading the result back.
     ///
@@ -1734,7 +1727,11 @@ pub trait PlatformHeadlessRenderer {
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()>;
 
     /// Returns the sprite atlas used by this renderer.
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
+
+    /// Gives back memory that recent frames didn't need. The next frame looks the same.
+    #[doc(hidden)]
+    fn trim_memory(&mut self, _level: TrimLevel) {}
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
@@ -1831,6 +1828,26 @@ pub trait PlatformDispatcher: Send + Sync {
 
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
+    /// Resolves a generic SVG font family to a platform family name.
+    fn generic_svg_font_family(&self, _family: crate::SvgFontFamily) -> Option<SharedString> {
+        None
+    }
+
+    /// Returns the collection index of a face whose bytes are shared by `font_data`.
+    fn svg_font_index(&self, _id: FontId) -> u32 {
+        0
+    }
+
+    /// Finds a fallback face covering the character, skipping faces used by this run.
+    fn svg_fallback_font(
+        &self,
+        _id: FontId,
+        _character: char,
+        _excluded: &[FontId],
+    ) -> Option<FontId> {
+        None
+    }
+
     /// Returns the namespace shared by this snapshot's font identities.
     fn text_epoch(&self) -> usize {
         0
@@ -2058,7 +2075,10 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
 pub enum AtlasKey {
     Glyph(RenderGlyphParams),
     Svg(RenderSvgParams),
+    SvgBytes(RenderSvgParams),
+    SvgExternal(RenderSvgParams),
     Image(RenderImageParams),
+    SvgImage(crate::ImageId, Size<DevicePixels>),
 }
 
 impl AtlasKey {
@@ -2074,8 +2094,10 @@ impl AtlasKey {
                     AtlasTextureKind::Monochrome
                 }
             }
-            AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
-            AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
+            AtlasKey::Svg(_) | AtlasKey::SvgBytes(_) | AtlasKey::SvgExternal(_) => {
+                AtlasTextureKind::Monochrome
+            }
+            AtlasKey::Image(_) | AtlasKey::SvgImage(..) => AtlasTextureKind::Polychrome,
         }
     }
 }
@@ -2098,14 +2120,44 @@ impl From<RenderImageParams> for AtlasKey {
     }
 }
 
+/// A monochrome raster with its unscaled SVG dimensions.
+pub type SvgAtlasRaster<'a> = (Size<DevicePixels>, Cow<'a, [u8]>, Size<f32>);
+
+/// The atlas tile and any SVG dimensions recorded when it was inserted.
+pub type SvgAtlasTile = (AtlasTile, Option<Size<f32>>);
+
+type AtlasRaster<'a> = (Size<DevicePixels>, Cow<'a, [u8]>, Option<Size<f32>>);
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
-    /// The builder runs with the atlas locked and must not re-enter the same atlas.
+    /// Maximum width or height of a texture in this atlas.
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(8192)
+    }
+
+    /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+    /// Inserts a monochrome SVG tile together with its intrinsic dimensions.
+    /// Atlases that only implement the generic builder can return no dimensions on a hit.
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        let mut intrinsic_size = None;
+        let tile = self.get_or_insert_with(key, &mut || {
+            Ok(build()?.map(|(size, bytes, intrinsic)| {
+                intrinsic_size = Some(intrinsic);
+                (size, bytes)
+            }))
+        })?;
+        Ok(tile.map(|tile| (tile, intrinsic_size)))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -2123,6 +2175,24 @@ pub trait PlatformAtlas {
     /// `None` means the atlas cannot say, and no tile may be kept.
     fn generation(&self) -> Option<u64> {
         None
+    }
+
+    /// A generation for retained scene paint, invalidated by removal of any tile.
+    /// An atlas without this guarantee must return `None`.
+    fn snapshot_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Records that draw number `draw_id` shows `tiles`, for [`Self::evict_unused`].
+    #[doc(hidden)]
+    fn mark_used(&self, _draw_id: u64, _tiles: &mut dyn Iterator<Item = AtlasTile>) {}
+
+    /// Removes every glyph and SVG tile last marked before draw number `oldest_kept`, as
+    /// [`Self::remove_where`] would, and returns how many there were. Images stay, because the
+    /// window tracks those itself. An atlas that doesn't record use removes nothing.
+    #[doc(hidden)]
+    fn evict_unused(&self, _oldest_kept: u64) -> usize {
+        0
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -2148,23 +2218,27 @@ pub trait AtlasBackend {
 
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct AtlasInvalidationFlag(Arc<AtomicBool>);
+pub struct AtlasInvalidationFlag(Rc<Cell<bool>>);
 
 impl AtlasInvalidationFlag {
     pub fn mark(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.set(true);
     }
 
     pub fn take(&self) -> bool {
-        self.0.load(Ordering::Acquire) && self.0.swap(false, Ordering::AcqRel)
+        self.0.take()
     }
 }
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, SvgAtlasTile>,
+    /// The draw that last used each tile, as far as [`Self::mark_used`] was told.
+    last_used: FxHashMap<(AtlasTextureId, TileId), u64>,
+    last_marked_draw: u64,
     glyphs_invalidated: AtlasInvalidationFlag,
     generation: u64,
+    non_glyph_removal: u64,
     text_epoch: usize,
     pub backend: Backend,
 }
@@ -2180,8 +2254,11 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            last_used: FxHashMap::default(),
+            last_marked_draw: 0,
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             generation: next_atlas_generation(),
+            non_glyph_removal: 0,
             text_epoch: 0,
             backend,
         }
@@ -2200,11 +2277,28 @@ impl<Backend> AtlasState<Backend> {
         self.generation
     }
 
+    /// See [`PlatformAtlas::snapshot_generation`].
+    pub fn snapshot_generation(&self) -> u64 {
+        self.generation.max(self.non_glyph_removal)
+    }
+
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.last_used.clear();
         self.generation = next_atlas_generation();
         reset_backend(&mut self.backend);
         self.glyphs_invalidated.mark();
+    }
+
+    /// See [`PlatformAtlas::mark_used`].
+    pub fn mark_used(&mut self, draw_id: u64, tiles: impl Iterator<Item = AtlasTile>) {
+        self.last_marked_draw = draw_id;
+        for tile in tiles {
+            // A replayed paint can still show a tile that was removed.
+            if let Some(last_used) = self.last_used.get_mut(&(tile.texture_id, tile.tile_id)) {
+                *last_used = draw_id;
+            }
+        }
     }
 }
 
@@ -2220,18 +2314,32 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        let entry = self.get_or_insert_entry_with(key, || {
+            Ok(build()?.map(|(size, bytes)| (size, bytes, None)))
+        })?;
+        Ok(entry.map(|(tile, _)| tile))
+    }
+
+    pub fn get_or_insert_svg_with<'a>(
+        &mut self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        self.get_or_insert_entry_with(key, || {
+            Ok(build()?.map(|(size, bytes, intrinsic_size)| (size, bytes, Some(intrinsic_size))))
+        })
+    }
+
+    fn get_or_insert_entry_with<'a>(
+        &mut self,
+        key: AtlasKey,
+        mut build: impl FnMut() -> Result<Option<AtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
         if let AtlasKey::Glyph(params) = &key {
             let epoch = params.font_id.text_epoch();
             anyhow::ensure!(epoch >= self.text_epoch, "stale text epoch atlas insertion");
             if epoch != self.text_epoch {
-                self.tiles_by_key.retain(|key, tile| {
-                    if matches!(key, AtlasKey::Glyph(_)) {
-                        self.backend.remove(*tile);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                self.remove_where(|key| matches!(key, AtlasKey::Glyph(_)));
                 self.text_epoch = epoch;
                 self.generation = next_atlas_generation();
                 self.glyphs_invalidated.mark();
@@ -2241,25 +2349,30 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
+                let Some((size, bytes, intrinsic_size)) = build()? else {
                     return Ok(None);
                 };
-                let is_image = matches!(entry.key(), AtlasKey::Image(_));
+                let is_image = matches!(entry.key(), AtlasKey::Image(_) | AtlasKey::SvgImage(..));
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
-                Ok(Some(tile))
+                entry.insert((tile, intrinsic_size));
+                self.last_used
+                    .insert((tile.texture_id, tile.tile_id), self.last_marked_draw);
+                Ok(Some((tile, intrinsic_size)))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
+        if let Some((tile, _)) = self.tiles_by_key.remove(key) {
             // A glyph run may still hold this tile, and its region can now go to another glyph.
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.generation = next_atlas_generation();
+            } else {
+                self.non_glyph_removal = next_atlas_generation();
             }
+            self.last_used.remove(&(tile.texture_id, tile.tile_id));
             self.backend.remove(tile);
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.glyphs_invalidated.mark();
@@ -2268,11 +2381,32 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     }
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
+        self.remove_tiles(|key, _| predicate(key));
+    }
+
+    /// See [`PlatformAtlas::evict_unused`].
+    pub fn evict_unused(&mut self, oldest_kept: u64) -> usize {
+        let before = self.tiles_by_key.len();
+        self.remove_tiles(|key, last_used| {
+            !matches!(key, AtlasKey::Image(_) | AtlasKey::SvgImage(..)) && last_used < oldest_kept
+        });
+        let left = self.tiles_by_key.len();
+        trim_buffer(&mut self.tiles_by_key, left);
+        trim_buffer(&mut self.last_used, left);
+        before - left
+    }
+
+    /// Removes each tile for which `predicate` returns true, given its key and last use.
+    fn remove_tiles(&mut self, mut predicate: impl FnMut(&AtlasKey, u64) -> bool) {
         let backend = &mut self.backend;
+        let last_used = &mut self.last_used;
+        let before = self.tiles_by_key.len();
         let mut removed_glyph = false;
-        self.tiles_by_key.retain(|key, tile| {
-            if predicate(key) {
+        self.tiles_by_key.retain(|key, (tile, _)| {
+            let id = (tile.texture_id, tile.tile_id);
+            if predicate(key, last_used.get(&id).copied().unwrap_or_default()) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                last_used.remove(&id);
                 backend.remove(*tile);
                 false
             } else {
@@ -2282,6 +2416,8 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         if removed_glyph {
             self.generation = next_atlas_generation();
             self.glyphs_invalidated.mark();
+        } else if self.tiles_by_key.len() != before {
+            self.non_glyph_removal = next_atlas_generation();
         }
     }
 
@@ -2294,7 +2430,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 /// tiles without uploading any pixels, so glyph, SVG, and image painting can
 /// run to completion in tests and headless platforms.
 pub struct HeadlessAtlas {
-    state: parking_lot::Mutex<AtlasState<HeadlessAtlasBackend>>,
+    state: RefCell<AtlasState<HeadlessAtlasBackend>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
@@ -2303,7 +2439,7 @@ impl Default for HeadlessAtlas {
         let state = AtlasState::default();
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         Self {
-            state: parking_lot::Mutex::new(state),
+            state: RefCell::new(state),
             glyphs_invalidated,
         }
     }
@@ -2365,19 +2501,35 @@ impl PlatformAtlas for HeadlessAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.state.borrow_mut().get_or_insert_with(key, build)
+    }
+
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        self.state.borrow_mut().get_or_insert_svg_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.state.lock().remove(key);
+        self.state.borrow_mut().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.state.lock().remove_where(predicate);
+        self.state.borrow_mut().remove_where(predicate);
+    }
+
+    fn mark_used(&self, draw_id: u64, tiles: &mut dyn Iterator<Item = AtlasTile>) {
+        self.state.borrow_mut().mark_used(draw_id, tiles);
+    }
+
+    fn evict_unused(&self, oldest_kept: u64) -> usize {
+        self.state.borrow_mut().evict_unused(oldest_kept)
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
+        self.state.borrow().texture_bytes(texture_id)
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -2385,12 +2537,16 @@ impl PlatformAtlas for HeadlessAtlas {
     }
 
     fn generation(&self) -> Option<u64> {
-        Some(self.state.lock().generation())
+        Some(self.state.borrow().generation())
+    }
+
+    fn snapshot_generation(&self) -> Option<u64> {
+        Some(self.state.borrow().snapshot_generation())
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, key: &AtlasKey) -> bool {
-        self.state.lock().contains(key)
+        self.state.borrow().contains(key)
     }
 }
 
@@ -2471,7 +2627,7 @@ pub enum AtlasTextureKind {
     Subpixel = 2,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct TileId(pub u32);
@@ -2494,6 +2650,7 @@ pub struct PlatformInputHandler {
     handler: Box<dyn InputHandler>,
     focus_id: Option<crate::FocusId>,
     pub(crate) mirror_scope: Option<usize>,
+    pub(crate) present_map: Option<crate::window::PresentMap>,
 }
 
 #[expect(missing_docs)]
@@ -2511,6 +2668,7 @@ impl PlatformInputHandler {
             handler,
             focus_id: None,
             mirror_scope: None,
+            present_map: None,
         }
     }
 
@@ -2610,12 +2768,24 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    fn painted_bounds(
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        mirror_scope: Option<usize>,
+        present_map: Option<crate::window::PresentMap>,
+    ) -> Bounds<Pixels> {
+        let bounds = window.mirror_bounds_out_for_scope(bounds, mirror_scope);
+        present_map.map_or(bounds, |map| map.bounds(bounds))
+    }
+
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
                 self.handler
                     .bounds_for_range(range_utf16, window, cx)
-                    .map(|bounds| window.mirror_bounds_out_for_scope(bounds, self.mirror_scope))
+                    .map(|bounds| {
+                        Self::painted_bounds(bounds, window, self.mirror_scope, self.present_map)
+                    })
             })
             .ok()
             .flatten()
@@ -2686,7 +2856,9 @@ impl PlatformInputHandler {
         Self::compute_ime_candidate_bounds(marked_range, &selection, |range| {
             self.handler
                 .bounds_for_range(range, window, cx)
-                .map(|bounds| window.mirror_bounds_out_for_scope(bounds, self.mirror_scope))
+                .map(|bounds| {
+                    Self::painted_bounds(bounds, window, self.mirror_scope, self.present_map)
+                })
         })
     }
 
@@ -2702,7 +2874,7 @@ impl PlatformInputHandler {
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
             .update(|window, cx| {
-                let point = window.mirror_point_for_scope(point, self.mirror_scope);
+                let point = window.text_input_point(point, self.mirror_scope, self.present_map);
                 self.handler.character_index_for_point(point, window, cx)
             })
             .ok()
@@ -3165,7 +3337,7 @@ pub struct WindowOptions {
     pub window_decorations: Option<WindowDecorations>,
 
     /// Icon image (X11 only)
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
@@ -3225,7 +3397,7 @@ pub struct WindowParams {
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    pub icon: Option<Arc<image::RgbaImage>>,
+    pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub display_id: Option<DisplayId>,
@@ -3805,83 +3977,6 @@ impl From<Image> for ClipboardItem {
     }
 }
 
-/// One of the editor's supported image formats (e.g. PNG, JPEG) - used when dealing with images in the clipboard
-#[derive(Clone, Copy, Debug, Eq, PartialEq, EnumIter, Hash)]
-pub enum ImageFormat {
-    // Sorted from most to least likely to be pasted into an editor,
-    // which matters when we iterate through them trying to see if
-    // clipboard content matches them.
-    /// .png
-    Png,
-    /// .jpeg or .jpg
-    Jpeg,
-    /// .webp
-    Webp,
-    /// .gif
-    Gif,
-    /// .svg
-    Svg,
-    /// .bmp
-    Bmp,
-    /// .tif or .tiff
-    Tiff,
-    /// .ico
-    Ico,
-    /// Netpbm image formats (.pbm, .ppm, .pgm).
-    Pnm,
-}
-
-impl ImageFormat {
-    /// Returns the mime type for the ImageFormat
-    pub const fn mime_type(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "image/png",
-            ImageFormat::Jpeg => "image/jpeg",
-            ImageFormat::Webp => "image/webp",
-            ImageFormat::Gif => "image/gif",
-            ImageFormat::Svg => "image/svg+xml",
-            ImageFormat::Bmp => "image/bmp",
-            ImageFormat::Tiff => "image/tiff",
-            ImageFormat::Ico => "image/ico",
-            ImageFormat::Pnm => "image/x-portable-anymap",
-        }
-    }
-
-    /// Returns the file extension for this image format (without leading dot).
-    pub const fn extension(self) -> &'static str {
-        match self {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpg",
-            ImageFormat::Webp => "webp",
-            ImageFormat::Gif => "gif",
-            ImageFormat::Svg => "svg",
-            ImageFormat::Bmp => "bmp",
-            ImageFormat::Tiff => "tiff",
-            ImageFormat::Ico => "ico",
-            ImageFormat::Pnm => "pnm",
-        }
-    }
-
-    /// Returns the ImageFormat for the given mime type, including known aliases.
-    pub fn from_mime_type(mime_type: &str) -> Option<Self> {
-        use strum::IntoEnumIterator;
-        Self::iter()
-            .find(|format| format.mime_type() == mime_type)
-            .or_else(|| Self::from_mime_type_alias(mime_type))
-    }
-
-    /// Non-canonical mime types that some producers use in the wild.
-    /// Unlike `mime_type()` which returns the single canonical form,
-    /// these are legacy or shortened variants we still need to recognize.
-    fn from_mime_type_alias(mime_type: &str) -> Option<Self> {
-        match mime_type {
-            "image/jpg" => Some(Self::Jpeg),
-            "image/tif" => Some(Self::Tiff),
-            _ => None,
-        }
-    }
-}
-
 /// An image, with a format and certain bytes
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -3891,77 +3986,6 @@ pub struct Image {
     pub bytes: Vec<u8>,
     /// The unique ID for the image
     pub id: u64,
-}
-
-pub(crate) fn decode_static_image(
-    bytes: &[u8],
-    format: image::ImageFormat,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
-        .into_decoder()
-        .context("creating image decoder")?;
-    decode_static_image_from_decoder(decoder)
-}
-
-pub(crate) fn decode_static_image_from_decoder(
-    mut decoder: impl image::ImageDecoder,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let orientation = decoder
-        .orientation()
-        .context("reading decoder's orientation")?;
-    let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
-    image.apply_orientation(orientation);
-
-    let mut data = image.into_rgba8();
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-
-    Ok(SmallVec::from_elem(Frame::new(data), 1))
-}
-
-fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a>,
-    format_name: &str,
-) -> Result<SmallVec<[Frame; 1]>> {
-    let mut frames = SmallVec::new();
-
-    for frame in decoder.into_frames() {
-        match frame {
-            Ok(mut frame) => {
-                // Convert from RGBA to BGRA.
-                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                frames.push(frame);
-            }
-            Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(frames)
-}
-
-pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    let decoder = GifDecoder::new(Cursor::new(bytes))?;
-    decode_animated_frames(decoder, "GIF")
-}
-
-pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
-
-    if decoder.has_animation() {
-        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-        decode_animated_frames(decoder, "WebP")
-    } else {
-        decode_static_image_from_decoder(decoder)
-    }
 }
 
 #[derive(Default)]
@@ -3978,13 +4002,13 @@ impl Hash for Image {
 impl Image {
     /// An empty image containing no data
     pub fn empty() -> Self {
-        Self::from_bytes(ImageFormat::Png, Vec::new())
+        Self::from_bytes(ImageFormat::PNG, Vec::new())
     }
 
     /// Create an image from a format and bytes
     pub fn from_bytes(format: ImageFormat, bytes: Vec<u8>) -> Self {
         Self {
-            id: hash(&bytes),
+            id: hash(&(&format, &bytes)),
             format,
             bytes,
         }
@@ -4053,28 +4077,33 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
-        let frames = match self.format {
-            ImageFormat::Gif => decode_gif_image(&self.bytes)?,
-            ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,
-            ImageFormat::Jpeg => decode_static_image(&self.bytes, image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => decode_webp_image(&self.bytes)?,
-            ImageFormat::Bmp => decode_static_image(&self.bytes, image::ImageFormat::Bmp)?,
-            ImageFormat::Tiff => decode_static_image(&self.bytes, image::ImageFormat::Tiff)?,
-            ImageFormat::Ico => decode_static_image(&self.bytes, image::ImageFormat::Ico)?,
-            ImageFormat::Svg => {
-                return svg_renderer
-                    .render_single_frame(&self.bytes, 1.0)
-                    .map_err(Into::into);
-            }
-            ImageFormat::Pnm => decode_static_image(&self.bytes, image::ImageFormat::Pnm)?,
-        };
+        self.to_image_data_with(svg_renderer, &crate::DefaultImageDecoder)
+    }
 
-        Ok(Arc::new(RenderImage::new(frames)))
+    /// Decode an encoded clipboard image with the supplied raster decoder.
+    pub fn to_image_data_with(
+        &self,
+        svg_renderer: SvgRenderer,
+        decoder: &dyn crate::ImageDecoder,
+    ) -> Result<Arc<RenderImage>> {
+        if self.format == ImageFormat::SVG {
+            return svg_renderer
+                .render_single_frame(&self.bytes, 1.0)
+                .map_err(Into::into);
+        }
+        decoder
+            .decode(
+                &self.bytes,
+                Some(&self.format),
+                crate::ImageDecodeLimits::default(),
+            )?
+            .map(Arc::new)
+            .with_context(|| format!("no decoder for {}", self.format.mime_type()))
     }
 
     /// Get the format of the clipboard image
     pub fn format(&self) -> ImageFormat {
-        self.format
+        self.format.clone()
     }
 
     /// Get the raw bytes of the clipboard image
@@ -4154,7 +4183,7 @@ mod image_tests {
     #[test]
     fn test_image_to_image_data_applies_exif_orientation() {
         let image = Image::from_bytes(
-            ImageFormat::Jpeg,
+            ImageFormat::JPEG,
             include_bytes!("../examples/image/exif-orientation-rotate-180.jpg").to_vec(),
         );
 
@@ -4170,7 +4199,7 @@ mod image_tests {
     #[test]
     fn test_svg_image_to_image_data_converts_to_bgra() {
         let image = Image::from_bytes(
-            ImageFormat::Svg,
+            ImageFormat::SVG,
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
 <rect width="1" height="1" fill="#38BDF8"/>
 </svg>"##
@@ -4200,19 +4229,13 @@ mod image_tests {
             31, 255, 144, 31, 255, 32, 63, 226, 23, 123, 32, 48, 0,
         ];
 
-        let image = Image::from_bytes(ImageFormat::Webp, ANIMATED_WEBP.to_vec());
+        let image = Image::from_bytes(ImageFormat::WEBP, ANIMATED_WEBP.to_vec());
         let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
 
         assert_eq!(render_image.frame_count(), 2);
         assert_eq!(render_image.size(0), size(1.into(), 1.into()));
-        assert_eq!(
-            Duration::from(render_image.delay(0)),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            Duration::from(render_image.delay(1)),
-            Duration::from_millis(100)
-        );
+        assert_eq!(render_image.frame_duration(0), Duration::from_millis(100));
+        assert_eq!(render_image.frame_duration(1), Duration::from_millis(100));
     }
 }
 

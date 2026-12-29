@@ -11,9 +11,7 @@ use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
 };
-use http_client::Url;
 use log::Level;
-use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
     collections::BTreeMap,
@@ -46,9 +44,13 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, button_or_scroll_from_event_detail, check_reply, get_reply,
-    get_valuator_axis_index, handle_connection_error, key_repeat::KeyRepeat, modifiers_from_state,
-    pressed_button_from_mask, selection::Clipboard, xcb_flush,
+    XimHandler, button_or_scroll_from_event_detail, check_reply,
+    dnd::{Xdnd, answered_paths},
+    get_reply, get_valuator_axis_index, handle_connection_error,
+    key_repeat::KeyRepeat,
+    modifiers_from_state, pressed_button_from_mask,
+    selection::Clipboard,
+    xcb_flush,
 };
 
 #[cfg(feature = "xdg-portal")]
@@ -60,15 +62,16 @@ use crate::linux::{
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     prefers_character_input, reveal_path_internal,
+    transfer::{BYTE_LIMIT, TRANSFER_TIMEOUT},
 };
 use crate::linux::{LinuxCommon, X11Window, modifiers_from_xinput_info};
 #[cfg(feature = "xdg-portal")]
 use gpui::WindowButtonLayout;
 use gpui::{
-    AnyWindowHandle, Bounds, CursorStyle, FileDropEvent, FrameRequestSource, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
-    Size, TouchPhase, WindowParams, WindowVisibility, point, px,
+    AnyWindowHandle, Bounds, CursorStyle, ExternalPaths, FileDropEvent, FrameRequestSource,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
+    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowParams, WindowVisibility, point, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -97,11 +100,13 @@ impl WindowRef {
         self.window.state.borrow().handle
     }
 
-    /// Whether the X server is presenting this window. Compositing window
-    /// managers rarely report `FULLY_OBSCURED`, so under them this is the
-    /// mapped state alone.
+    /// Compositing window managers can minimize a window without unmapping
+    /// it or sending a `VisibilityNotify`.
     fn visibility(&self) -> WindowVisibility {
-        if self.is_mapped && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED) {
+        if self.is_mapped
+            && !self.is_hidden_by_wm()
+            && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED)
+        {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -134,6 +139,7 @@ struct RefreshDemand {
     // Id of the live timer; a superseded timer sees another id and drops itself.
     timer: Option<u64>,
     requested: bool,
+    retry_only: bool,
     next_timer: u64,
 }
 
@@ -144,17 +150,27 @@ impl RefreshDemand {
         self.next_timer = self.next_timer.wrapping_add(1);
         self.timer = Some(id);
         self.requested = false;
+        self.retry_only = false;
         id
     }
 
     // Records demand; returns an id only when a parked window needs a new timer.
     fn request(&mut self) -> Option<u64> {
-        if self.timer.is_some() {
+        if self.timer.is_some() && !self.retry_only {
             self.requested = true;
             None
         } else {
             Some(self.start())
         }
+    }
+
+    fn request_retry(&mut self) -> Option<u64> {
+        if self.timer.is_some() {
+            return None;
+        }
+        let timer = self.start();
+        self.retry_only = true;
+        Some(timer)
     }
 
     // Returns false when the ticking timer is no longer the live one.
@@ -163,15 +179,18 @@ impl RefreshDemand {
             return false;
         }
         self.requested = false;
+        self.retry_only = false;
         true
     }
 
     // Returns whether the timer ticks again; it parks once a tick owes nothing.
-    fn end_tick(&mut self, id: u64, presented: bool) -> bool {
+    fn end_tick(&mut self, id: u64, frame_owed: bool, retry_pending: bool) -> bool {
         if self.timer != Some(id) {
             return false;
         }
-        let again = self.requested || presented;
+        let regular_demand = self.requested || frame_owed;
+        self.retry_only = retry_pending && !regular_demand;
+        let again = regular_demand || self.retry_only;
         self.requested = false;
         if !again {
             self.timer = None;
@@ -182,6 +201,7 @@ impl RefreshDemand {
     fn park(&mut self) {
         self.timer = None;
         self.requested = false;
+        self.retry_only = false;
     }
 }
 
@@ -215,14 +235,6 @@ impl From<xim::ClientError> for EventHandlerError {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Xdnd {
-    other_window: xproto::Window,
-    drag_type: u32,
-    retrieved: bool,
-    position: Point<Pixels>,
-}
-
 #[derive(Debug)]
 struct PointerDeviceState {
     horizontal: ScrollAxisState,
@@ -233,14 +245,14 @@ struct PointerDeviceState {
 struct ScrollAxisState {
     /// Valuator number for looking up this axis's scroll value.
     valuator_number: Option<u16>,
-    /// Conversion factor from scroll units to lines.
+    /// Conversion factor from raw 32.32 units to lines.
     multiplier: f32,
     /// Last scroll value for calculating scroll delta.
     ///
     /// This gets set to `None` whenever it might be invalid - when devices change or when window focus changes.
     /// The logic errs on the side of invalidating this, since the consequence is just skipping the delta of one scroll event.
     /// The consequence of not invalidating it can be large invalid deltas, which are much more user visible.
-    scroll_value: Option<f32>,
+    scroll_value: Option<i64>,
 }
 
 pub struct X11ClientState {
@@ -338,6 +350,10 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        if state.xdnd_state.target == x_window {
+            // GPUI forgets the files itself when it closes the window.
+            state.abandon_xdnd();
+        }
     }
 
     pub fn schedule_frame(&self, x_window: xproto::Window) {
@@ -345,6 +361,15 @@ impl X11ClientStatePtr {
             return;
         };
         client.0.borrow_mut().schedule_frame(x_window);
+    }
+
+    pub(super) fn schedule_present_retry(&self, x_window: xproto::Window, deadline: Instant) {
+        if let Some(client) = self.get_client() {
+            client
+                .0
+                .borrow_mut()
+                .arm_refresh_loop(x_window, Some(deadline));
+        }
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -588,6 +613,7 @@ impl X11Connection {
         let clipboard = Clipboard::new(
             xcb_connection.clone(),
             xcb_connection.setup().roots[x_root_index].root,
+            common.borrow().clipboard_images.clone(),
         )
         .context("Failed to initialize clipboard")?;
 
@@ -746,6 +772,17 @@ impl X11Client {
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
                         }
+                        XDPEvent::TextRenderingMode(mode) => {
+                            if client.with_common(|common| {
+                                common.text_system.set_system_rendering_mode(mode)
+                            }) {
+                                let mut state = client.0.borrow_mut();
+                                let windows: Vec<_> = state.windows.keys().copied().collect();
+                                for x_window in windows {
+                                    state.request_redraw(x_window);
+                                }
+                            }
+                        }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
                             // the scale factor comes from.
@@ -876,14 +913,8 @@ impl X11Client {
             }
 
             for x_window in windows_to_refresh {
-                let window = self
-                    .0
-                    .borrow()
-                    .windows
-                    .get(&x_window)
-                    .and_then(|window| window.is_mapped.then(|| window.window.clone()));
-                if let Some(window) = window {
-                    window.refresh(RequestFrameOptions {
+                if let Some(window) = self.get_window(x_window) {
+                    window.expose(RequestFrameOptions {
                         require_presentation: true,
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),
@@ -960,6 +991,68 @@ impl X11Client {
             .map(|window_reference| window_reference.window.clone())
     }
 
+    /// Delivers a drop whose data has been read, then tells the source how it ended.
+    fn finish_xdnd_drop(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        if !state.xdnd_state.dropped {
+            // The window closed while it took the files, which already ended the drag.
+            return;
+        }
+        let drag = state.take_xdnd();
+        drop(state);
+        let position = drag.position;
+        let accepted = if drag.accepts() && !window.is_blocked() {
+            // The app declines the drop if it no longer has these files.
+            window
+                .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }))
+                .file_drop_accepted
+        } else {
+            end_file_drag(window);
+            false
+        };
+        let state = self.0.borrow();
+        xdnd_send(&state.xcb_connection, drag.finished(&state.atoms, accepted));
+    }
+
+    /// Ends the read of the dragged data, and with it a drop that waited for the data.
+    fn finish_xdnd_read(&self, paths: ExternalPaths) {
+        let mut state = self.0.borrow_mut();
+        let Some(window) = state
+            .windows
+            .get(&state.xdnd_state.target)
+            .map(|window| window.window.clone())
+        else {
+            return;
+        };
+        let accepted = !paths.paths().is_empty() && !window.is_blocked();
+        state.end_xdnd_read(accepted);
+        let position = state.xdnd_state.position;
+        let dropped = state.xdnd_state.dropped;
+        if !accepted && !dropped {
+            // The last status promised the source that a drop would be taken.
+            let status = state.xdnd_state.status(&state.atoms, false);
+            xdnd_send(&state.xcb_connection, status);
+        }
+        drop(state);
+        if accepted {
+            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered {
+                position,
+                paths,
+            }));
+        }
+        if dropped {
+            self.finish_xdnd_drop(&window);
+        }
+    }
+
+    /// Ends a drag that left its target, or that a new drag replaces.
+    fn abandon_xdnd(&self) {
+        let window = self.0.borrow_mut().abandon_xdnd();
+        if let Some(window) = window {
+            end_file_drag(&window);
+        }
+    }
+
     fn handle_event(&self, event: Event, is_held: bool) -> Option<()> {
         let selection_event = self.0.borrow_mut().clipboard.handle_event(&event);
         self.clipboard_progress();
@@ -996,7 +1089,7 @@ impl X11Client {
             }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
-                let [atom, arg1, arg2, arg3, arg4] = event.data.as_data32();
+                let [atom, _, arg2, arg3, _] = event.data.as_data32();
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
 
                 if atom == delete_window_atom {
@@ -1018,114 +1111,106 @@ impl X11Client {
                 }
 
                 if event.type_ == state.atoms.XdndEnter {
-                    state.xdnd_state.other_window = atom;
-                    if (arg1 & 0x1) == 0x1 {
-                        state.xdnd_state.drag_type = xdnd_get_supported_atom(
-                            &state.xcb_connection,
-                            &state.atoms,
-                            state.xdnd_state.other_window,
-                        );
-                    } else {
-                        if let Some(atom) = [arg2, arg3, arg4]
-                            .into_iter()
-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
-                        {
-                            state.xdnd_state.drag_type = atom;
-                        }
-                    }
+                    drop(state);
+                    self.abandon_xdnd();
+                    state = self.0.borrow_mut();
+                    let atoms = &state.atoms;
+                    let supported_text = [
+                        atoms.TEXT_PLAIN_UTF8,
+                        atoms.TEXT_PLAIN,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                        atoms.STRING,
+                    ];
+                    let drag_type =
+                        xdnd_enter_atom(event.data, atoms.TextUriList, &supported_text, |source| {
+                            get_reply(
+                                || "Failed to get XDnD supported atoms",
+                                state.xcb_connection.get_property(
+                                    false,
+                                    source,
+                                    atoms.XdndTypeList,
+                                    AtomEnum::ANY,
+                                    0,
+                                    1024,
+                                ),
+                            )
+                            .log_with_level(Level::Warn)
+                        });
+                    state.xdnd_state = Xdnd::enter(atom, event.window, drag_type);
                 } else if event.type_ == state.atoms.XdndLeave {
+                    if !state.xdnd_state.is_from(atom, event.window) {
+                        return Some(());
+                    }
                     let position = state.xdnd_state.position;
                     drop(state);
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
-                    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
-                    self.0.borrow_mut().xdnd_state = Xdnd::default();
+                    self.abandon_xdnd();
                 } else if event.type_ == state.atoms.XdndPosition {
+                    if !state.xdnd_state.is_from(atom, event.window) {
+                        return Some(());
+                    }
+                    // XdndPosition carries the root coordinates reported by the source.
+                    // The pointer may have moved by the time we process this message.
+                    let root = state.xcb_connection.setup().roots[state.x_root_index].root;
                     if let Ok(pos) = get_reply(
-                        || "Failed to query pointer position",
-                        state.xcb_connection.query_pointer(event.window),
+                        || "Failed to translate XDnD position",
+                        state.xcb_connection.translate_coordinates(
+                            root,
+                            event.window,
+                            (arg2 >> 16) as i16,
+                            arg2 as i16,
+                        ),
                     ) {
                         state.xdnd_state.position = Point::new(
-                            px(pos.win_x as f32 / state.scale_factor),
-                            px(pos.win_y as f32 / state.scale_factor),
+                            px(pos.dst_x as f32 / state.scale_factor),
+                            px(pos.dst_y as f32 / state.scale_factor),
                         );
                     }
-                    if !state.xdnd_state.retrieved {
-                        check_reply(
-                            || "Failed to convert selection for drag and drop",
-                            state.xcb_connection.convert_selection(
-                                event.window,
-                                state.atoms.XdndSelection,
-                                state.xdnd_state.drag_type,
-                                state.atoms.XDND_DATA,
-                                arg3,
-                            ),
-                        )
-                        .log_err();
+                    let blocked = window.is_blocked();
+                    if !blocked {
+                        state.request_xdnd_data(arg3);
                     }
-                    xdnd_send_status(
-                        &state.xcb_connection,
-                        &state.atoms,
-                        event.window,
-                        state.xdnd_state.other_window,
-                        arg4,
-                    );
+                    let accepted = !blocked && state.xdnd_state.accepts();
+                    let status = state.xdnd_state.status(&state.atoms, accepted);
+                    xdnd_send(&state.xcb_connection, status);
                     let position = state.xdnd_state.position;
                     drop(state);
-                    window
-                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+                    if accepted {
+                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending {
+                            position,
+                        }));
+                    }
                 } else if event.type_ == state.atoms.XdndDrop {
-                    xdnd_send_finished(
-                        &state.xcb_connection,
-                        &state.atoms,
-                        event.window,
-                        state.xdnd_state.other_window,
-                    );
-                    let position = state.xdnd_state.position;
+                    if !state.xdnd_state.is_from(atom, event.window) || state.xdnd_state.dropped {
+                        return Some(());
+                    }
+                    state.xdnd_state.dropped = true;
+                    if !window.is_blocked() {
+                        state.request_xdnd_data(arg2);
+                        if !state.xdnd_state.is_read() {
+                            // The source waits for XdndFinished, which follows the data.
+                            return Some(());
+                        }
+                    }
                     drop(state);
-                    window
-                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
-                    self.0.borrow_mut().xdnd_state = Xdnd::default();
+                    self.finish_xdnd_drop(&window);
                 }
             }
             Event::SelectionNotify(event) => {
-                let window = self.get_window(event.requestor)?;
-                let state = self.0.borrow_mut();
-                let reply = get_reply(
-                    || "Failed to get XDND_DATA",
-                    state.xcb_connection.get_property(
-                        false,
-                        event.requestor,
-                        state.atoms.XDND_DATA,
-                        AtomEnum::ANY,
-                        0,
-                        1024,
-                    ),
-                )
-                .log_err();
-                let Some(reply) = reply else {
+                let state = self.0.borrow();
+                if !state.xdnd_state.awaits(&event, &state.atoms) {
                     return Some(());
-                };
-                if let Ok(file_list) = str::from_utf8(&reply.value) {
-                    let paths: SmallVec<[_; 2]> = file_list
-                        .lines()
-                        .filter_map(|path| Url::parse(path).log_err())
-                        .filter_map(|url| match url.to_file_path() {
-                            Ok(url) => Some(url),
-                            Err(()) => {
-                                log::error!("Failed turn {url:?} into a file path");
-                                None
-                            }
-                        })
-                        .collect();
-                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                        position: state.xdnd_state.position,
-                        paths: gpui::ExternalPaths(paths),
-                    });
-                    drop(state);
-                    window.handle_input(input);
-                    self.0.borrow_mut().xdnd_state.retrieved = true;
                 }
+                // Without a property the source could not convert its data.
+                let paths = if event.property == x11rb::NONE {
+                    ExternalPaths::default()
+                } else {
+                    state.xdnd_paths(event.requestor)
+                };
+                drop(state);
+                self.finish_xdnd_read(paths);
             }
             Event::ConfigureNotify(event) => {
                 let bounds = Bounds {
@@ -1150,6 +1235,10 @@ impl X11Client {
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
                     .log_err();
+                let state = self.0.borrow_mut();
+                if event.atom == state.atoms._NET_WM_STATE {
+                    handle_visibility_changed(state, event.window);
+                }
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
@@ -1352,10 +1441,7 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
@@ -1430,10 +1516,7 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.current_count;
@@ -1481,10 +1564,7 @@ impl X11Client {
                     };
                 }
                 let pressed_button = pressed_button_from_mask(event.button_mask[0]);
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1524,10 +1604,7 @@ impl X11Client {
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1568,10 +1645,7 @@ impl X11Client {
                 state.pinch_scale = 1.0;
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
@@ -1585,10 +1659,7 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 // scale is in FP16.16 format: divide by 65536 to get the float value
                 let new_absolute_scale = event.scale as f32 / 65536.0;
                 let previous_scale = state.pinch_scale;
@@ -1608,10 +1679,7 @@ impl X11Client {
                 state.pinch_scale = 1.0;
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
@@ -1697,7 +1765,7 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !text.is_empty();
         drop(state);
-        window.handle_ime_preedit(text);
+        window.handle_xim_preedit(text);
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
@@ -1787,20 +1855,6 @@ impl X11Client {
         )
         .log_err()
         .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
-    }
-
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn is_screen_capture_supported(&self) -> bool {
-        true
-    }
-
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn screen_capture_sources(
-        &self,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>>
-    {
-        let foreground_executor = self.0.borrow().common.borrow().foreground_executor.clone();
-        gpui::scap_screen_capture::scap_screen_sources(&foreground_executor)
     }
 
     pub(crate) fn open_window(
@@ -2140,6 +2194,111 @@ impl X11Client {
 }
 
 impl X11ClientState {
+    /// Asks the source for the dragged data unless this drag already did.
+    fn request_xdnd_data(&mut self, time: xproto::Timestamp) {
+        if self.xdnd_state.is_unrequested() {
+            let requestor = self.start_xdnd_read(time).log_err();
+            self.xdnd_state.request(requestor);
+        }
+    }
+
+    /// Converts the dragged data into a property of a new window and returns that window.
+    fn start_xdnd_read(&self, time: xproto::Timestamp) -> anyhow::Result<xproto::Window> {
+        let xcb = &self.xcb_connection;
+        let requestor = xcb.generate_id()?;
+        let this = self.this.clone();
+        // The window names the read, so this timer cannot end a later one.
+        self.loop_handle
+            .insert_source(
+                calloop::timer::Timer::from_duration(TRANSFER_TIMEOUT),
+                move |_, _, _| {
+                    if let Some(client) = this.get_client()
+                        && client.0.borrow().xdnd_state.is_reading(requestor)
+                    {
+                        log::warn!("the XDnD source did not send its data in time");
+                        client.finish_xdnd_read(ExternalPaths::default());
+                        // The answer to the source can read events that no longer wake the loop.
+                        let xcb = client.0.borrow().xcb_connection.clone();
+                        client.process_x11_events(&xcb).log_err();
+                    }
+                    calloop::timer::TimeoutAction::Drop
+                },
+            )
+            .map_err(|error| anyhow!("Failed to time the XDnD read: {error}"))?;
+        xcb.create_window(
+            0,
+            requestor,
+            xcb.setup().roots[self.x_root_index].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            xproto::WindowClass::INPUT_ONLY,
+            0,
+            &xproto::CreateWindowAux::new(),
+        )?
+        .ignore_error();
+        check_reply(
+            || "Failed to convert selection for drag and drop",
+            xcb.convert_selection(
+                requestor,
+                self.atoms.XdndSelection,
+                self.xdnd_state.drag_type,
+                self.atoms.XDND_DATA,
+                time,
+            ),
+        )
+        .inspect_err(|_| destroy_requestor(xcb, requestor))?;
+        Ok(requestor)
+    }
+
+    /// The local files that the source stored on `requestor`.
+    fn xdnd_paths(&self, requestor: xproto::Window) -> ExternalPaths {
+        get_reply(
+            || "Failed to get XDND_DATA",
+            self.xcb_connection.get_property(
+                false,
+                requestor,
+                self.atoms.XDND_DATA,
+                AtomEnum::ANY,
+                0,
+                (BYTE_LIMIT / 4) as u32,
+            ),
+        )
+        .log_err()
+        .map(|reply| answered_paths(&reply, self.xdnd_state.drag_type, &self.atoms))
+        .unwrap_or_default()
+    }
+
+    /// Ends the read of the dragged data if it is running. Its window goes, and with it whatever
+    /// the source stored or still sends.
+    fn end_xdnd_read(&mut self, has_paths: bool) {
+        if let Some(requestor) = self.xdnd_state.end_read(has_paths) {
+            destroy_requestor(&self.xcb_connection, requestor);
+        }
+    }
+
+    fn take_xdnd(&mut self) -> Xdnd {
+        self.end_xdnd_read(false);
+        std::mem::take(&mut self.xdnd_state)
+    }
+
+    /// Ends the drag, if there is one, without a drop. A source that already dropped is told so.
+    /// Returns the target, which must tell the app, unless it closed.
+    fn abandon_xdnd(&mut self) -> Option<X11WindowStatePtr> {
+        let drag = self.take_xdnd();
+        if drag.source == x11rb::NONE {
+            return None;
+        }
+        if drag.dropped {
+            xdnd_send(&self.xcb_connection, drag.finished(&self.atoms, false));
+        }
+        self.windows
+            .get(&drag.target)
+            .map(|window| window.window.clone())
+    }
+
     fn has_xim(&self) -> bool {
         self.ximc.is_some() && self.xim_handler.is_some()
     }
@@ -2191,7 +2350,7 @@ impl X11ClientState {
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
                 // A shown window ticks once, then parks unless a frame is owed.
                 let timer = window_ref.refresh_demand.start();
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer, None);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
@@ -2241,7 +2400,7 @@ impl X11ClientState {
                     return;
                 };
                 let timer = window_ref.refresh_demand.start();
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer, None);
                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
                     return;
                 };
@@ -2253,20 +2412,44 @@ impl X11ClientState {
         }
     }
 
+    /// Makes the next frame of a window repaint everything, and asks for that frame.
+    #[cfg(feature = "xdg-portal")]
+    fn request_redraw(&mut self, x_window: xproto::Window) {
+        if let Some(window_ref) = self.windows.get(&x_window) {
+            window_ref.window.state.borrow_mut().redraw_requested = true;
+            self.schedule_frame(x_window);
+        }
+    }
+
     // Wakes a parked refresh timer when GPUI owes the window a frame.
     fn schedule_frame(&mut self, x_window: xproto::Window) {
+        self.arm_refresh_loop(x_window, None);
+    }
+
+    fn arm_refresh_loop(&mut self, x_window: xproto::Window, retry_at: Option<Instant>) {
         let Some(window_ref) = self.windows.get_mut(&x_window) else {
             return;
         };
         // An unmapped or hidden window ticks once when it is shown.
-        let Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) = window_ref.refresh_state
+        let Some(RefreshState::PeriodicRefresh {
+            refresh_rate,
+            ref mut event_loop_token,
+        }) = window_ref.refresh_state
         else {
             return;
         };
-        let Some(timer) = window_ref.refresh_demand.request() else {
+        let timer = if retry_at.is_some() {
+            window_ref.refresh_demand.request_retry()
+        } else {
+            window_ref.refresh_demand.request()
+        };
+        let Some(timer) = timer else {
             return;
         };
-        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer);
+        if let Some(token) = event_loop_token.take() {
+            self.loop_handle.remove(token);
+        }
+        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate, timer, retry_at);
         if let Some(window_ref) = self.windows.get_mut(&x_window)
             && let Some(RefreshState::PeriodicRefresh {
                 event_loop_token: token,
@@ -2283,9 +2466,14 @@ impl X11ClientState {
         x_window: xproto::Window,
         refresh_rate: Duration,
         timer: u64,
+        retry_at: Option<Instant>,
     ) -> RegistrationToken {
+        let source = retry_at.map_or_else(
+            calloop::timer::Timer::immediate,
+            calloop::timer::Timer::from_deadline,
+        );
         self.loop_handle
-            .insert_source(calloop::timer::Timer::immediate(), {
+            .insert_source(source, {
                 let this = self.this.clone();
                 move |instant, (), _| {
                     let Some(client) = this.get_client() else {
@@ -2307,28 +2495,37 @@ impl X11ClientState {
                     };
                     // A present outside a tick, such as an expose, owes this tick nothing.
                     window.take_frame_owed();
-                    window.refresh(RequestFrameOptions {
-                        require_presentation: false,
-                        force_render: false,
-                        signal_at: PlatformFrameSignal::capture(|| instant),
-                        signal_source: FrameRequestSource::LocalSchedule,
-                    });
+                    window.refresh(refresh_frame_options(
+                        instant,
+                        window.present_retry_at(),
+                        Instant::now(),
+                    ));
                     client.process_x11_events(&xcb_connection).log_err();
 
                     // A present asks for the next tick, as a Wayland frame callback does.
-                    let presented = window.take_frame_owed();
-                    let again = {
+                    let frame_owed = window.take_frame_owed();
+                    let retry_at = window.present_retry_at();
+                    let (again, retry_only) = {
                         let mut state = client.0.borrow_mut();
-                        state.windows.get_mut(&x_window).is_some_and(|window_ref| {
-                            finish_refresh_tick(
-                                &mut window_ref.refresh_demand,
-                                &mut window_ref.refresh_state,
-                                timer,
-                                presented,
-                            )
-                        })
+                        let Some(window_ref) = state.windows.get_mut(&x_window) else {
+                            return calloop::timer::TimeoutAction::Drop;
+                        };
+                        let again = finish_refresh_tick(
+                            &mut window_ref.refresh_demand,
+                            &mut window_ref.refresh_state,
+                            timer,
+                            frame_owed,
+                            retry_at.is_some(),
+                        );
+                        (again, window_ref.refresh_demand.retry_only)
                     };
-                    refresh_timeout_action(again, instant, Instant::now(), refresh_rate)
+                    refresh_timeout_action(
+                        again,
+                        retry_at.filter(|_| retry_only),
+                        instant,
+                        Instant::now(),
+                        refresh_rate,
+                    )
                 }
             })
             .expect("Failed to initialize window refresh timer")
@@ -2479,7 +2676,7 @@ pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
-/// Applies a mapped/obscured change to the refresh loop and reports the
+/// Applies a visibility change to the refresh loop and reports the
 /// resulting visibility to the window. Consumes the client borrow because the
 /// visibility callback re-enters GPUI.
 fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xproto::Window) {
@@ -2493,8 +2690,15 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     window.set_visibility(visibility);
 }
 
-fn fp3232_to_f32(value: xinput::Fp3232) -> f32 {
-    value.integral as f32 + value.frac as f32 / u32::MAX as f32
+/// XI2 reports pointer coordinates in FP16.16 fixed point: whole pixels in the
+/// high 16 bits and the fraction in the low 16, so one pixel is 65536 units.
+fn xi2_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
+    let logical = |value: xinput::Fp1616| px(value as f32 / 65536.0 / scale_factor);
+    point(logical(x), logical(y))
+}
+
+fn fp3232_bits(value: xinput::Fp3232) -> i64 {
+    (i64::from(value.integral) << 32) | i64::from(value.frac)
 }
 
 fn detect_compositor_gpu(
@@ -2618,83 +2822,56 @@ fn check_gtk_frame_extents_supported(
     supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
 }
 
-fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
-    atom == atoms.TEXT
-        || atom == atoms.STRING
-        || atom == atoms.UTF8_STRING
-        || atom == atoms.TEXT_PLAIN
-        || atom == atoms.TEXT_PLAIN_UTF8
-        || atom == atoms.TextUriList
+fn xdnd_enter_atom(
+    data: ClientMessageData,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
+    read_type_list: impl FnOnce(xproto::Window) -> Option<xproto::GetPropertyReply>,
+) -> xproto::Atom {
+    let [source, flags, first, second, third] = data.as_data32();
+    if flags & 1 != 0 {
+        let reply = read_type_list(source);
+        let offered = reply.as_ref().and_then(|reply| reply.value32());
+        xdnd_preferred_atom(offered.into_iter().flatten(), uri_list, supported_text)
+    } else {
+        xdnd_preferred_atom([first, second, third], uri_list, supported_text)
+    }
 }
 
-fn xdnd_get_supported_atom(
-    xcb_connection: &XCBConnection,
-    supported_atoms: &XcbAtoms,
-    target: xproto::Window,
-) -> u32 {
-    if let Some(reply) = get_reply(
-        || "Failed to get XDnD supported atoms",
-        xcb_connection.get_property(
-            false,
-            target,
-            supported_atoms.XdndTypeList,
-            AtomEnum::ANY,
-            0,
-            1024,
-        ),
-    )
-    .log_with_level(Level::Warn)
-        && let Some(atoms) = reply.value32()
-    {
-        for atom in atoms {
-            if xdnd_is_atom_supported(atom, supported_atoms) {
-                return atom;
-            }
+fn xdnd_preferred_atom(
+    offered: impl IntoIterator<Item = xproto::Atom>,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
+) -> xproto::Atom {
+    let mut fallback = None;
+    for atom in offered {
+        // File drops need URLs; a plain-text offer may contain only bare paths.
+        if atom == uri_list {
+            return atom;
+        }
+        if fallback.is_none() && supported_text.contains(&atom) {
+            fallback = Some(atom);
         }
     }
-    0
+    fallback.unwrap_or(x11rb::NONE)
 }
 
-fn xdnd_send_finished(
-    xcb_connection: &XCBConnection,
-    atoms: &XcbAtoms,
-    source: xproto::Window,
-    target: xproto::Window,
-) {
-    let message = ClientMessageEvent {
-        format: 32,
-        window: target,
-        type_: atoms.XdndFinished,
-        data: ClientMessageData::from([source, 1, atoms.XdndActionCopy, 0, 0]),
-        sequence: 0,
-        response_type: xproto::CLIENT_MESSAGE_EVENT,
-    };
-    check_reply(
-        || "Failed to send XDnD finished event",
-        xcb_connection.send_event(false, target, EventMask::default(), message),
-    )
-    .log_err();
-    xcb_connection.flush().log_err();
+/// Makes the app forget the dragged files.
+fn end_file_drag(window: &X11WindowStatePtr) {
+    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited));
 }
 
-fn xdnd_send_status(
-    xcb_connection: &XCBConnection,
-    atoms: &XcbAtoms,
-    source: xproto::Window,
-    target: xproto::Window,
-    action: u32,
-) {
-    let message = ClientMessageEvent {
-        format: 32,
-        window: target,
-        type_: atoms.XdndStatus,
-        data: ClientMessageData::from([source, 1, 0, 0, action]),
-        sequence: 0,
-        response_type: xproto::CLIENT_MESSAGE_EVENT,
-    };
+fn destroy_requestor(xcb_connection: &XCBConnection, requestor: xproto::Window) {
+    if let Some(cookie) = xcb_connection.destroy_window(requestor).log_err() {
+        cookie.ignore_error();
+    }
+    xcb_flush(xcb_connection);
+}
+
+fn xdnd_send(xcb_connection: &XCBConnection, message: ClientMessageEvent) {
     check_reply(
-        || "Failed to send XDnD status event",
-        xcb_connection.send_event(false, target, EventMask::default(), message),
+        || "Failed to answer the XDnD source",
+        xcb_connection.send_event(false, message.window, EventMask::default(), message),
     )
     .log_err();
     xcb_connection.flush().log_err();
@@ -2767,7 +2944,7 @@ fn scroll_data_to_axis_state(
 ) -> ScrollAxisState {
     ScrollAxisState {
         valuator_number: Some(data.number),
-        multiplier: SCROLL_LINES / fp3232_to_f32(data.increment),
+        multiplier: SCROLL_LINES / fp3232_bits(data.increment) as f32,
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
     }
 }
@@ -2805,10 +2982,12 @@ fn get_axis_scroll_delta_and_update_state(
 ) -> Option<f32> {
     let axis_index = get_valuator_axis_index(&event.valuator_mask, axis.valuator_number?)?;
     if let Some(axis_value) = event.axisvalues.get(axis_index) {
-        let new_scroll = fp3232_to_f32(*axis_value);
+        // XInput reports cumulative positions. Rounding them to f32 before
+        // subtraction loses small wheel movements as the position grows.
+        let new_scroll = fp3232_bits(*axis_value);
         let delta_scroll = axis
             .scroll_value
-            .map(|old_scroll| (old_scroll - new_scroll) * axis.multiplier);
+            .map(|old_scroll| old_scroll.wrapping_sub(new_scroll) as f32 * axis.multiplier);
         axis.scroll_value = Some(new_scroll);
         delta_scroll
     } else {
@@ -3145,6 +3324,111 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_scroll_at_large_valuator_positions() {
+        let mut pointer = PointerDeviceState {
+            horizontal: ScrollAxisState::default(),
+            vertical: scroll_data_to_axis_state(
+                &xinput::DeviceClassDataScroll {
+                    number: 3,
+                    scroll_type: xinput::ScrollType::VERTICAL,
+                    flags: xinput::ScrollFlags::default(),
+                    increment: xinput::Fp3232 {
+                        integral: 1,
+                        frac: 0,
+                    },
+                },
+                None,
+            ),
+        };
+        let mut motion = |step: u32| {
+            let mut event = xinput::MotionEvent::default();
+            event.valuator_mask = vec![1 << 3];
+            event.axisvalues = vec![xinput::Fp3232 {
+                integral: (1 << 21) + (step / 8) as i32,
+                frac: (step % 8) << 29,
+            }];
+            get_scroll_delta_and_update_state(&mut pointer, &event).map(|delta| delta.y)
+        };
+        assert_eq!(motion(0), None);
+        for step in 1..=8 {
+            assert_eq!(motion(step), Some(-SCROLL_LINES / 8.0));
+        }
+        assert_eq!(motion(7), Some(SCROLL_LINES / 8.0));
+    }
+
+    #[test]
+    fn xi2_positions_are_fp16_16() {
+        assert_eq!(
+            xi2_position((60 << 16) | 0x8000, 7 << 16, 1.0),
+            point(px(60.5), px(7.))
+        );
+        assert_eq!(
+            xi2_position(120 << 16, -(4 << 16), 2.0),
+            point(px(60.), px(-2.))
+        );
+    }
+
+    #[test]
+    fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
+        let source = 100;
+        let destination = 200;
+        let enter: xproto::Atom = 300;
+        let plain: xproto::Atom = 10;
+        let plain_utf8: xproto::Atom = 11;
+        let uri_list: xproto::Atom = 12;
+        let extra: xproto::Atom = 13;
+        let supported_text = [plain_utf8, plain];
+
+        let inline = ClientMessageEvent::new(
+            32,
+            destination,
+            enter,
+            [source, 5 << 24, plain, plain_utf8, uri_list],
+        );
+        let property =
+            ClientMessageEvent::new(32, destination, enter, [source, (5 << 24) | 1, 0, 0, 0]);
+
+        let reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 4,
+            value: [plain, plain_utf8, uri_list, extra]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+            ..Default::default()
+        };
+
+        let inline_target = xdnd_enter_atom(inline.data, uri_list, &supported_text, |_| {
+            panic!("inline XdndEnter should not read XdndTypeList");
+        });
+        let property_target = xdnd_enter_atom(property.data, uri_list, &supported_text, |window| {
+            assert_eq!(window, source);
+            Some(reply)
+        });
+        assert_eq!([inline_target, property_target], [uri_list, uri_list]);
+    }
+
+    #[test]
+    fn xdnd_enter_falls_back_to_first_supported_text_or_none() {
+        let plain = 10;
+        let plain_utf8 = 11;
+        let uri_list = 12;
+        let unsupported = 20;
+        let supported_text = [plain_utf8, plain];
+        for ([first, second, third], expected) in [
+            ([unsupported, plain, plain_utf8], plain),
+            ([unsupported, 0, 0], x11rb::NONE),
+        ] {
+            let data = ClientMessageData::from([100, 5 << 24, first, second, third]);
+            assert_eq!(
+                xdnd_enter_atom(data, uri_list, &supported_text, |_| None),
+                expected
+            );
+        }
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")
@@ -3512,9 +3796,9 @@ mod tests {
         let first = demand.start();
         assert!(demand.begin_tick(first));
         // The first paint presents, so one more tick follows it.
-        assert!(demand.end_tick(first, true));
+        assert!(demand.end_tick(first, true, false));
         assert!(demand.begin_tick(first));
-        assert!(!demand.end_tick(first, false));
+        assert!(!demand.end_tick(first, false, false));
         assert_eq!(demand.timer, None);
         assert!(!demand.requested);
     }
@@ -3524,7 +3808,7 @@ mod tests {
         let mut demand = RefreshDemand::default();
         let first = demand.start();
         assert!(demand.begin_tick(first));
-        assert!(!demand.end_tick(first, false));
+        assert!(!demand.end_tick(first, false, false));
         let woken = demand.request();
         assert!(woken.is_some_and(|woken| woken != first));
         // Further demand before the tick rides the timer already armed.
@@ -3538,11 +3822,11 @@ mod tests {
         let timer = demand.start();
         assert!(demand.begin_tick(timer));
         assert_eq!(demand.request(), None);
-        assert!(demand.end_tick(timer, false));
+        assert!(demand.end_tick(timer, false, false));
         // Demand before a tick is served by that tick, which then parks.
         assert_eq!(demand.request(), None);
         assert!(demand.begin_tick(timer));
-        assert!(!demand.end_tick(timer, false));
+        assert!(!demand.end_tick(timer, false, false));
         assert_eq!(demand.timer, None);
     }
 
@@ -3555,10 +3839,10 @@ mod tests {
         let new = demand.start();
         assert_ne!(old, new);
         assert!(!demand.begin_tick(old));
-        assert!(!demand.end_tick(old, true));
+        assert!(!demand.end_tick(old, true, false));
         assert_eq!(demand.timer, Some(new));
         assert!(demand.begin_tick(new));
-        assert!(demand.end_tick(new, true));
+        assert!(demand.end_tick(new, true, false));
     }
 
     #[test]
@@ -3577,16 +3861,16 @@ mod tests {
         let mut demand = RefreshDemand::default();
         let first = demand.start();
         assert!(demand.begin_tick(first));
-        assert!(!demand.end_tick(first, false));
+        assert!(!demand.end_tick(first, false, false));
         assert_eq!(demand.timer, None);
         // Recovery triggered during an Expose draw wakes the parked timer once.
         let recovery = demand.request().expect("recovery must arm a fresh timer");
         assert_ne!(recovery, first);
         assert!(demand.begin_tick(recovery));
         // The recovery tick presents a frame, so one follow-up tick settles and parks.
-        assert!(demand.end_tick(recovery, true));
+        assert!(demand.end_tick(recovery, true, false));
         assert!(demand.begin_tick(recovery));
-        assert!(!demand.end_tick(recovery, false));
+        assert!(!demand.end_tick(recovery, false, false));
         assert_eq!(demand.timer, None);
     }
 
@@ -3613,7 +3897,13 @@ mod tests {
             event_loop_token: Some(token_a),
         });
         assert!(demand.begin_tick(first));
-        assert!(finish_refresh_tick(&mut demand, &mut state, first, true));
+        assert!(finish_refresh_tick(
+            &mut demand,
+            &mut state,
+            first,
+            true,
+            false
+        ));
         assert!(matches!(
             state,
             Some(RefreshState::PeriodicRefresh {
@@ -3629,7 +3919,13 @@ mod tests {
             refresh_rate,
             event_loop_token: Some(token_b),
         });
-        assert!(!finish_refresh_tick(&mut demand, &mut state, first, false));
+        assert!(!finish_refresh_tick(
+            &mut demand,
+            &mut state,
+            first,
+            false,
+            false
+        ));
         assert!(matches!(
             state,
             Some(RefreshState::PeriodicRefresh {
@@ -3640,7 +3936,13 @@ mod tests {
 
         // Live idle tick parks and clears the stored token so drop will not remove it twice.
         assert!(demand.begin_tick(second));
-        assert!(!finish_refresh_tick(&mut demand, &mut state, second, false));
+        assert!(!finish_refresh_tick(
+            &mut demand,
+            &mut state,
+            second,
+            false,
+            false
+        ));
         assert!(matches!(
             state,
             Some(RefreshState::PeriodicRefresh {
@@ -3655,10 +3957,17 @@ mod tests {
         let rate = Duration::from_millis(16);
         let origin = Instant::now();
         assert!(matches!(
-            refresh_timeout_action(false, origin, origin + Duration::from_millis(20), rate),
+            refresh_timeout_action(
+                false,
+                None,
+                origin,
+                origin + Duration::from_millis(20),
+                rate
+            ),
             calloop::timer::TimeoutAction::Drop
         ));
-        let action = refresh_timeout_action(true, origin, origin + Duration::from_millis(20), rate);
+        let action =
+            refresh_timeout_action(true, None, origin, origin + Duration::from_millis(20), rate);
         assert!(matches!(
             action,
             calloop::timer::TimeoutAction::ToInstant(next) if next == origin + Duration::from_millis(32)
@@ -3666,14 +3975,28 @@ mod tests {
     }
 }
 
+fn refresh_frame_options(
+    instant: Instant,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> RequestFrameOptions {
+    RequestFrameOptions {
+        require_presentation: retry_at.is_some_and(|deadline| deadline <= now),
+        force_render: false,
+        signal_at: PlatformFrameSignal::capture(|| instant),
+        signal_source: FrameRequestSource::LocalSchedule,
+    }
+}
+
 fn finish_refresh_tick(
     refresh_demand: &mut RefreshDemand,
     refresh_state: &mut Option<RefreshState>,
     timer: u64,
-    presented: bool,
+    frame_owed: bool,
+    retry_pending: bool,
 ) -> bool {
     let live = refresh_demand.timer == Some(timer);
-    let again = refresh_demand.end_tick(timer, presented);
+    let again = refresh_demand.end_tick(timer, frame_owed, retry_pending);
     if live
         && !again
         && let Some(RefreshState::PeriodicRefresh {
@@ -3686,14 +4009,409 @@ fn finish_refresh_tick(
     again
 }
 
+#[cfg(test)]
+mod present_retry_tests {
+    use super::super::window::{FrameWake, PresentState, run_draw_pass, run_expose};
+    use super::*;
+    use gpui::{
+        AppContext, Context, FrameFeedbackEvent, Hitbox, HitboxBehavior, IntoElement, Render,
+        Styled, TestAppContext, Window, canvas, point, size,
+    };
+    use std::cell::Cell;
+
+    const RATE: Duration = Duration::from_micros(16_667);
+
+    #[derive(Default)]
+    struct RefreshHarness {
+        demand: RefCell<RefreshDemand>,
+        present: RefCell<PresentState>,
+        attempts: Cell<usize>,
+    }
+
+    impl RefreshHarness {
+        fn submit(&self, now: Instant, presented: bool) {
+            self.submit_draw(0, now, presented);
+        }
+
+        fn submit_draw(&self, draw_id: u64, now: Instant, presented: bool) {
+            run_draw_pass(
+                &self.present,
+                |state| {
+                    if !state.can_present(draw_id, || now) {
+                        return state.retry_at().map(FrameWake::Retry);
+                    }
+                    self.attempts.set(self.attempts.get() + 1);
+                    state.finish(presented, false, || now)
+                },
+                |wake| {
+                    assert!(self.present.try_borrow().is_ok());
+                    let FrameWake::Retry(deadline) = wake else {
+                        unreachable!()
+                    };
+                    assert_eq!(self.present.borrow().retry_at(), Some(deadline));
+                    self.demand.borrow_mut().request_retry();
+                },
+            );
+        }
+
+        fn tick(
+            &self,
+            timer: u64,
+            now: Instant,
+            request_frame: impl FnOnce(RequestFrameOptions),
+        ) -> Option<Instant> {
+            assert!(self.demand.borrow_mut().begin_tick(timer));
+            self.present.borrow_mut().take_presented();
+            let retry_at = self.present.borrow().retry_at();
+            request_frame(refresh_frame_options(now, retry_at, now));
+            let mut demand = self.demand.borrow_mut();
+            let mut present = self.present.borrow_mut();
+            let frame_owed = present.take_presented();
+            let retry_at = present.retry_at();
+            let again = finish_refresh_tick(
+                &mut demand,
+                &mut None,
+                timer,
+                frame_owed,
+                retry_at.is_some(),
+            );
+            match refresh_timeout_action(
+                again,
+                retry_at.filter(|_| demand.retry_only),
+                now,
+                now + Duration::from_nanos(1),
+                RATE,
+            ) {
+                calloop::timer::TimeoutAction::ToInstant(next) => Some(next),
+                calloop::timer::TimeoutAction::Drop => None,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    struct Surface {
+        left: Pixels,
+        painted: Rc<RefCell<Option<(u64, Hitbox)>>>,
+    }
+
+    impl Render for Surface {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let left = self.left;
+            let painted = self.painted.clone();
+            canvas(
+                move |_, window, _| {
+                    window.insert_hitbox(
+                        Bounds::new(point(left, Pixels::ZERO), size(px(40.), px(40.))),
+                        HitboxBehavior::Normal,
+                    )
+                },
+                move |_, hitbox, window, _| {
+                    painted.replace(Some((window.current_draw_id().unwrap(), hitbox)));
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn parked_expose_timeout_retries_same_draw_with_frozen_hitboxes(cx: &mut TestAppContext) {
+        let now = Instant::now();
+        let refresh = RefreshHarness::default();
+        let timer = refresh.demand.borrow_mut().start();
+        assert_eq!(refresh.tick(timer, now, |_| {}), None);
+        let painted = Rc::new(RefCell::new(None));
+        let handle = cx.add_window(|_, _| Surface {
+            left: px(0.),
+            painted: painted.clone(),
+        });
+        let native = cx.test_window(handle.into());
+        native.enable_frame_feedback();
+        let submitted = Rc::new(Cell::new(None));
+        let _subscription = handle
+            .update(cx, |_, window, cx| {
+                let submitted = submitted.clone();
+                window
+                    .observe_frame_feedback(cx, move |event, _, _| {
+                        if let FrameFeedbackEvent::Submitted { draw_id, .. } = event {
+                            submitted.set(Some(draw_id));
+                        }
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        let expose = || {
+            native.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+        };
+        expose();
+        let (original_draw, original_hit) = painted.borrow().clone().unwrap();
+        assert_eq!(submitted.get(), Some(original_draw));
+        handle
+            .update(cx, |view, _, _| {
+                view.left = px(100.);
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx);
+        })
+        .unwrap();
+        let (pending_draw, pending_hit) = painted.borrow().clone().unwrap();
+        assert_ne!(pending_draw, original_draw);
+
+        native.skip_next_present();
+        run_expose(
+            &refresh.present,
+            PresentState::request_fresh_present,
+            || {
+                expose();
+                refresh.submit(now, false);
+            },
+        );
+        assert_eq!(submitted.get(), Some(original_draw));
+        let check_hits = |cx: &mut TestAppContext, old, new| {
+            handle
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        original_hit.is_hovered_at(point(px(10.), px(10.)), window),
+                        old
+                    );
+                    assert_eq!(
+                        pending_hit.is_hovered_at(point(px(110.), px(10.)), window),
+                        new
+                    );
+                })
+                .unwrap();
+        };
+        check_hits(cx, true, false);
+
+        let timer = refresh
+            .demand
+            .borrow()
+            .timer
+            .expect("Expose timeout must arm a parked refresh timer");
+        let deadline = refresh
+            .present
+            .borrow()
+            .retry_at()
+            .expect("paced Expose retry");
+        assert_eq!(deadline, now + RATE);
+        refresh.submit(now + RATE / 2, false);
+        assert_eq!(refresh.attempts.get(), 1);
+        let next = refresh
+            .tick(timer, deadline, |options| {
+                native.simulate_frame_request(options);
+                refresh.submit(deadline, submitted.get() == Some(pending_draw));
+            })
+            .unwrap();
+        assert_eq!(submitted.get(), Some(pending_draw));
+        check_hits(cx, false, true);
+        assert_eq!(refresh.tick(timer, next, |_| {}), None);
+    }
+
+    #[gpui::test]
+    fn ordinary_redraw_in_parked_cooldown_retries_latest_draw(cx: &mut TestAppContext) {
+        let refresh = RefreshHarness::default();
+        let painted = Rc::new(RefCell::new(None));
+        let handle = cx.add_window(|_, _| Surface {
+            left: px(0.),
+            painted: painted.clone(),
+        });
+        let native = cx.test_window(handle.into());
+        native.enable_frame_feedback();
+        let submitted = Rc::new(Cell::new(None));
+        let _subscription = handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                let submitted = submitted.clone();
+                window
+                    .observe_frame_feedback(cx, move |event, _, _| {
+                        if let FrameFeedbackEvent::Submitted { draw_id, .. } = event {
+                            submitted.set(Some(draw_id));
+                        }
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, _| assert!(window.is_window_active()))
+            .unwrap();
+        native.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        let (original_draw, original_hit) = painted.borrow().clone().unwrap();
+        assert_eq!(submitted.get(), Some(original_draw));
+
+        let timer = refresh.demand.borrow_mut().start();
+        let mut now = Instant::now();
+        for _ in 0..6 {
+            now = refresh
+                .tick(timer, now, |_| {
+                    refresh.submit_draw(original_draw, now, false)
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            refresh.tick(timer, now, |_| refresh.submit_draw(
+                original_draw,
+                now,
+                false
+            )),
+            None
+        );
+        assert_eq!(refresh.attempts.get(), 7);
+        assert!(refresh.demand.borrow().timer.is_none());
+        assert!(refresh.present.borrow().retry_at().is_none());
+
+        handle
+            .update(cx, |view, _, cx| {
+                view.left = px(100.);
+                cx.notify();
+            })
+            .unwrap();
+        let requested_at = now + RATE * 6;
+        let deadline = now + RATE * 32;
+        let timer = refresh.demand.borrow_mut().request().unwrap();
+        native.skip_next_present();
+        assert_eq!(
+            refresh.tick(timer, requested_at, |options| {
+                assert!(!options.require_presentation);
+                native.simulate_frame_request(options);
+                let draw_id = painted.borrow().as_ref().unwrap().0;
+                assert_ne!(draw_id, original_draw);
+                refresh.submit_draw(draw_id, requested_at, true);
+            }),
+            Some(deadline),
+            "an ordinary redraw in the parked cooldown must arm one retry"
+        );
+        assert_eq!(refresh.attempts.get(), 7);
+        let (pending_draw, pending_hit) = painted.borrow().clone().unwrap();
+        let check_hits = |cx: &mut TestAppContext, old, new| {
+            handle
+                .update(cx, |_, window, _| {
+                    assert_eq!(
+                        original_hit.is_hovered_at(point(px(10.), px(10.)), window),
+                        old
+                    );
+                    assert_eq!(
+                        pending_hit.is_hovered_at(point(px(110.), px(10.)), window),
+                        new
+                    );
+                })
+                .unwrap();
+        };
+        assert_eq!(submitted.get(), Some(original_draw));
+        check_hits(cx, true, false);
+
+        let next = refresh
+            .tick(timer, deadline, |options| {
+                assert!(options.require_presentation);
+                native.simulate_frame_request(options);
+                refresh.submit_draw(
+                    pending_draw,
+                    deadline,
+                    submitted.get() == Some(pending_draw),
+                );
+            })
+            .unwrap();
+        assert_eq!(submitted.get(), Some(pending_draw));
+        assert_eq!(painted.borrow().as_ref().unwrap().0, pending_draw);
+        assert_eq!(refresh.attempts.get(), 8);
+        assert!(refresh.present.borrow().retry_at().is_none());
+        check_hits(cx, false, true);
+        assert_eq!(refresh.tick(timer, next, |_| {}), None);
+        assert!(refresh.demand.borrow().timer.is_none());
+    }
+
+    #[test]
+    fn repeated_timeouts_back_off_park_and_reset_on_success() {
+        let refresh = RefreshHarness::default();
+        let timer = refresh.demand.borrow_mut().start();
+        let mut now = Instant::now();
+        for (attempt, factor) in [1, 1, 2, 4, 8, 16].into_iter().enumerate() {
+            let next = refresh.tick(timer, now, |_| refresh.submit(now, false));
+            assert_eq!(next, Some(now + RATE * factor));
+            if factor > 1 {
+                refresh.submit(now + RATE / 2, false);
+            }
+            assert_eq!(refresh.attempts.get(), attempt + 1);
+            now = next.unwrap();
+        }
+        assert_eq!(
+            refresh.tick(timer, now, |_| refresh.submit(now, false)),
+            None
+        );
+        assert_eq!(refresh.attempts.get(), 7);
+        assert!(refresh.demand.borrow().timer.is_none());
+        assert!(refresh.present.borrow().retry_at().is_none());
+        refresh.submit(now + RATE, false);
+        assert_eq!(refresh.attempts.get(), 7);
+
+        // Expose during the parked cooldown can still arm exactly one attempt.
+        let exposed_at = now + RATE;
+        run_expose(
+            &refresh.present,
+            PresentState::request_fresh_present,
+            || {
+                refresh.submit(exposed_at, false);
+            },
+        );
+        let timer = refresh.demand.borrow().timer.unwrap();
+        let deadline = refresh.present.borrow().retry_at().unwrap();
+        assert_eq!(deadline, now + RATE * 32);
+        assert_eq!(
+            refresh.tick(timer, deadline, |_| refresh.submit(deadline, false)),
+            None
+        );
+        assert_eq!(refresh.attempts.get(), 8);
+
+        now = deadline + RATE * 32;
+        let timer = refresh.demand.borrow_mut().request().unwrap();
+        let next = refresh
+            .tick(timer, now, |_| refresh.submit(now, true))
+            .unwrap();
+        assert_eq!(refresh.present.borrow().retry_at(), None);
+        assert_eq!(refresh.attempts.get(), 9);
+        assert_eq!(
+            refresh.tick(timer, next, |_| refresh.submit(next, false)),
+            Some(next + RATE),
+        );
+        assert!(refresh.demand.borrow().retry_only);
+    }
+
+    #[test]
+    fn renderer_rebuild_releases_the_parked_cooldown() {
+        let now = Instant::now();
+        let mut state = PresentState::default();
+        for _ in 0..7 {
+            state.finish(false, false, || now);
+        }
+        assert!(!state.can_present(0, || now));
+        assert!(matches!(
+            state.finish(false, true, || now),
+            Some(FrameWake::Rebuild)
+        ));
+        assert!(state.can_present(1, || now));
+        assert!(state.finish(false, false, || now).is_none());
+    }
+}
+
 fn refresh_timeout_action(
     again: bool,
+    retry_at: Option<Instant>,
     mut instant: Instant,
     now: Instant,
     refresh_rate: Duration,
 ) -> calloop::timer::TimeoutAction {
     if !again {
         return calloop::timer::TimeoutAction::Drop;
+    }
+    if let Some(deadline) = retry_at {
+        return calloop::timer::TimeoutAction::ToInstant(deadline.max(now));
     }
     while instant < now {
         instant += refresh_rate;

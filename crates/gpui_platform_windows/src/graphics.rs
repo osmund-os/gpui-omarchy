@@ -8,9 +8,11 @@ pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
 
 #[cfg(not(feature = "d3d11"))]
 mod unavailable {
-    use std::sync::Arc;
+    use std::rc::Rc;
 
     use anyhow::Result;
+    #[cfg(feature = "test-support")]
+    use gpui::BgraImage;
     use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
     use windows::Win32::Foundation::HWND;
 
@@ -66,11 +68,11 @@ mod unavailable {
             &mut self,
             _scene: &Scene,
             _background_appearance: WindowBackgroundAppearance,
-        ) -> Result<image::RgbaImage> {
+        ) -> Result<BgraImage> {
             match *self {}
         }
 
-        pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        pub(crate) fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
             match *self {}
         }
 

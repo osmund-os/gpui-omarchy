@@ -1,4 +1,5 @@
 //! Qt's `LayoutMirroring` for a window: layout stays logical, paint and pointer reflect, and a unit (a text line or an unmirrored region) moves whole.
+use super::PresentMap;
 use crate::{
     Background, BackgroundTag, Bounds, ContentMask, Corners, Edges, Pixels, Point, Primitive, Quad,
     ScaledPixels, ScrollDelta, Size, TransformationMatrix, Underline, point, px,
@@ -27,16 +28,28 @@ impl MirrorUnit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PresentedRawMask {
+    pub(super) raw: Bounds<Pixels>,
+    pub(super) map: Option<PresentMap>,
+}
+
+struct MirrorMask {
+    raw: PresentedRawMask,
+    physical: Bounds<Pixels>,
+}
+
 #[derive(Default)]
 pub(crate) struct Mirror {
     pub(crate) enabled: bool,
-    /// Physical content masks, parallel to the window's logical mask stack while enabled.
-    masks: Vec<Bounds<Pixels>>,
+    /// Raw and physical masks, parallel to the window's logical stack while enabled.
+    masks: Vec<MirrorMask>,
     unit: Option<MirrorUnit>,
     pub(crate) scope: Option<usize>,
-    pub(crate) event_scope: Option<usize>,
     pub(crate) hitbox_start: usize,
     pub(crate) hitbox_end: usize,
+    /// The current element's mask stack depths at prepaint and paint entry.
+    pub(super) mask_depths: (usize, usize),
     viewport: Size<Pixels>,
     scale: f32,
 }
@@ -49,9 +62,9 @@ impl Mirror {
         self.masks.clear();
         self.unit = None;
         self.scope = None;
-        self.event_scope = None;
         self.hitbox_start = 0;
         self.hitbox_end = 0;
+        self.mask_depths = (0, 0);
     }
 
     fn round(&self, value: Pixels) -> Pixels {
@@ -107,10 +120,13 @@ impl Mirror {
         }
     }
 
-    pub(crate) fn push_mask(&mut self, logical: Bounds<Pixels>) {
+    pub(super) fn push_mask(&mut self, logical: Bounds<Pixels>, map: Option<PresentMap>) {
         if self.enabled {
             let physical = self.bounds(logical).intersect(&self.mask());
-            self.masks.push(physical);
+            self.masks.push(MirrorMask {
+                raw: PresentedRawMask { raw: logical, map },
+                physical,
+            });
         }
     }
 
@@ -118,6 +134,14 @@ impl Mirror {
         if self.enabled {
             self.masks.pop();
         }
+    }
+
+    pub(super) fn raw_mask_depth(&self) -> usize {
+        self.masks.len()
+    }
+
+    pub(super) fn raw_masks(&self) -> impl Iterator<Item = PresentedRawMask> + '_ {
+        self.masks.iter().map(|mask| mask.raw)
     }
 
     pub(crate) fn region_delta(&self) -> Option<Pixels> {
@@ -141,7 +165,7 @@ impl Mirror {
     fn mask(&self) -> Bounds<Pixels> {
         self.masks
             .last()
-            .copied()
+            .map(|mask| mask.physical)
             .unwrap_or_else(|| Bounds::new(Point::default(), self.viewport))
     }
 
@@ -218,6 +242,13 @@ impl Mirror {
             Primitive::NativeView(native_view) => {
                 native_view.bounds.origin.x += self.scaled_shift(&native_view.bounds);
                 native_view.content_mask = mask;
+            }
+            Primitive::BackdropBlur(blur) => {
+                blur.bounds.origin.x += self.scaled_shift(&blur.bounds);
+                if reflect {
+                    blur.corner_radii = swap_corners(blur.corner_radii);
+                }
+                blur.content_mask = mask;
             }
         }
     }

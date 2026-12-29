@@ -259,7 +259,7 @@ fn load_underline(instance_id: u32) -> Underline {
 }
 
 fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
-    var cursor = instance_cursor(instance_id * 28u);
+    var cursor = instance_cursor(instance_id * 32u);
     return MonochromeSprite(
         read_word(&cursor),
         read_word(&cursor),
@@ -268,6 +268,7 @@ fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
         read_bounds(&cursor),
         read_hsla(&cursor),
         read_transformation(&cursor),
+        vec4<f32>(read_f32(&cursor), read_f32(&cursor), read_f32(&cursor), read_f32(&cursor)),
     );
 }
 

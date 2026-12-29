@@ -1,6 +1,6 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    Point, ScaledPixels, Size, Style, Window, size,
     util::{
         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
         round_to_device_pixel,
@@ -402,6 +402,35 @@ impl TaffyLayoutEngine {
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
 
+    pub(crate) fn constrain_overlay(
+        &mut self,
+        id: LayoutId,
+        children: &[LayoutId],
+        maximum: Size<Pixels>,
+        scale_factor: f32,
+    ) {
+        let max_width = (maximum.width.0 * scale_factor).floor();
+        let max_height = (maximum.height.0 * scale_factor).floor();
+        let cap = |dimension: taffy::LengthPercentageAuto, limit: f32, default: f32| {
+            let value = dimension
+                .resolve_to_option(limit, |_, _| default)
+                .unwrap_or(default);
+            taffy::LengthPercentageAuto::length(value.min(limit))
+        };
+        for node in std::iter::once(&id).chain(children) {
+            let mut style = self.taffy.style(node.0).expect(EXPECT_MESSAGE).clone();
+            style.max_size.width = cap(style.max_size.width, max_width, max_width);
+            style.max_size.height = cap(style.max_size.height, max_height, max_height);
+            style.min_size.width = cap(style.min_size.width, max_width, 0.);
+            style.min_size.height = cap(style.min_size.height, max_height, 0.);
+            self.taffy.set_style(node.0, style).expect(EXPECT_MESSAGE);
+            self.cache.nodes[node_key(node.0)].stretched = true;
+        }
+        // The overlay may have been measured as a descendant of the window root.
+        // Treat it as a repeated computation to evict every cached absolute bound.
+        self.computed_layouts.insert(id);
+    }
+
     // Used to understand performance
     #[allow(dead_code)]
     fn count_all_children(&self, parent: LayoutId) -> anyhow::Result<u32> {
@@ -624,17 +653,13 @@ impl TaffyLayoutEngine {
     //    guaranteed.
     //
     // We apply absolute edge rounding for each element's outer box in
-    // post-layout rounding to preserve closure. Border and padding widths
-    // are not touched by post-layout rounding; they keep their pre-layout
-    // rounded value so that they remain stable under translation.
+    // post-layout rounding to preserve closure. Absolute border and padding
+    // lengths keep their pre-layout snapped values regardless of position.
     //
-    // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
-    // edges will still close globally, and painted border widths are still
-    // snapped independently, but the raw content-box origin can carry a
-    // 1dp residual into descendants.
+    // The distance between snapped edges can nevertheless differ from
+    // the resolved padding by a device pixel. For example, -0.5 and 1.5
+    // snap to 0 and 1. Scroll containers and lists use these distances
+    // so their content bounds agree with the snapped positions of children.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
@@ -670,6 +695,32 @@ impl TaffyLayoutEngine {
         let bounds = (snapped_bounds / scale_factor).map(Pixels);
         self.absolute_layout_bounds.insert(id, bounds);
         bounds
+    }
+
+    /// The unsnapped origin in device pixels after `layout_bounds`.
+    pub(crate) fn raw_layout_origin(&self, id: LayoutId) -> Point<ScaledPixels> {
+        self.absolute_outer_origins[&id].map(ScaledPixels)
+    }
+
+    /// The padding of `id` as distances between snapped edges, resolved by layout.
+    pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        self.layout_bounds(id, scale_factor);
+        let origin = *self
+            .absolute_outer_origins
+            .get(&id)
+            .expect("absolute outer origin should be cached");
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let far = origin + Point::from(Size::from(layout.size));
+        let padding = layout.padding;
+        let span = |start, end| {
+            Pixels((round_half_toward_zero(end) - round_half_toward_zero(start)) / scale_factor)
+        };
+        Edges {
+            top: span(origin.y, origin.y + padding.top),
+            right: span(far.x - padding.right, far.x),
+            bottom: span(far.y - padding.bottom, far.y),
+            left: span(origin.x, origin.x + padding.left),
+        }
     }
 }
 
@@ -1194,7 +1245,7 @@ mod tests {
                         before_cached(window);
                     }
                     window.refresh();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     let observation = (!rebuild).then(|| after_cached(window));
                     let mut bounds = window
                         .rendered_frame
@@ -1601,7 +1652,7 @@ mod tests {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     window.layout_node_count()
                 })
                 .expect("window should remain open");

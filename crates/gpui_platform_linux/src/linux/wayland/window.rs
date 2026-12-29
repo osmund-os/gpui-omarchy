@@ -39,15 +39,17 @@ use crate::linux::wayland::{
     presentation::{FrameFeedback, FrameFeedbackData, WindowFrameCounter, frame_target},
     serial::SerialKind,
 };
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    Globals, Output, PendingActivation, WaylandClientStatePtr, get_window, update_visibility,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
-    FrameRequestSource, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowControls, WindowDecorations, WindowKind, WindowParams,
-    WindowVisibility,
+    FrameRequestSource, FrameSubmission, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel,
+    RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, TrimLevel, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -142,6 +144,7 @@ pub struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub surface: wl_surface::WlSurface,
+    title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
@@ -182,7 +185,10 @@ pub struct WaylandWindowState {
     presented_frames: WindowFrameCounter,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: ResizeThrottle,
+    /// The target time of the frame being requested, `None` between frames.
     frame_time: Option<Instant>,
+    /// The latest target time, which the next one must not precede.
+    last_frame_time: Option<Instant>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -720,12 +726,16 @@ impl WaylandWindowState {
                 surface.set_buffer_scale(initial_scale as i32);
             }
         }
+        let title = surface_state
+            .toplevel()
+            .and(options.titlebar)
+            .and_then(|titlebar| titlebar.title);
         // Send title, app_id, decoration mode and the initial empty commit before the renderer is
         // created and the application builds its root view, so the compositor computes and delivers
         // xdg_surface.configure in parallel with both, with all pre-map window metadata committed
         // atomically in one shot.
         let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
+            if let Some(title) = &title {
                 xdg_state.toplevel.set_title(title.to_string());
             }
 
@@ -757,6 +767,7 @@ impl WaylandWindowState {
             parent,
             children: FxHashMap::default(),
             surface,
+            title: title.unwrap_or_default().to_string(),
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
@@ -783,6 +794,7 @@ impl WaylandWindowState {
             in_progress_configure: None,
             resize_throttle: ResizeThrottle::default(),
             frame_time: None,
+            last_frame_time: None,
             client,
             appearance,
             handle,
@@ -1727,7 +1739,6 @@ mod deferred_frame_tests {
             primary_selection_manager: None,
             wm_base: xdg_wm_base::XdgWmBase::inert(backend.clone()),
             shm: wl_shm::WlShm::inert(backend.clone()),
-            seat: wl_seat::WlSeat::inert(backend.clone()),
             viewporter: None,
             presentation: None,
             fractional_scale_manager: None,
@@ -1755,6 +1766,7 @@ mod deferred_frame_tests {
                 parent: None,
                 children: FxHashMap::default(),
                 surface: wl_surface::WlSurface::inert(backend.clone()),
+                title: String::new(),
                 app_id: None,
                 appearance: WindowAppearance::Light,
                 kde_blur: None,
@@ -1794,6 +1806,7 @@ mod deferred_frame_tests {
                 in_progress_configure: None,
                 resize_throttle: ResizeThrottle::default(),
                 frame_time: None,
+                last_frame_time: None,
                 in_progress_window_controls: None,
                 window_controls: WindowControls::default(),
                 client_inset: None,
@@ -1810,9 +1823,17 @@ mod deferred_frame_tests {
         (window, source)
     }
 
+    /// The platform window GPUI would hold. It is never dropped, since dropping it needs a client.
+    fn platform_window(
+        window: &WaylandWindowStatePtr,
+    ) -> Rc<std::mem::ManuallyDrop<WaylandWindow>> {
+        Rc::new(std::mem::ManuallyDrop::new(WaylandWindow(window.clone())))
+    }
+
     #[gpui::test]
     fn compositor_callback_leaves_one_draw_for_dispatch_after_input(cx: &mut gpui::TestAppContext) {
         let (window, source) = frame_test_window(cx);
+        let platform = platform_window(&window);
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
         event_loop
             .handle()
@@ -1822,14 +1843,15 @@ mod deferred_frame_tests {
             })
             .unwrap();
         let input_dispatched = Rc::new(Cell::new(false));
-        let draws = Rc::new(Cell::new(0));
+        let frame_times = Rc::new(RefCell::new(Vec::new()));
         window.callbacks.borrow_mut().request_frame = Some(Box::new({
             let input_dispatched = input_dispatched.clone();
-            let draws = draws.clone();
+            let frame_times = frame_times.clone();
+            let platform = platform.clone();
             move |options| {
                 assert!(input_dispatched.get(), "frame ran before input dispatch");
                 assert_eq!(options.signal_source, FrameRequestSource::NativeCallback);
-                draws.set(draws.get() + 1);
+                frame_times.borrow_mut().push(platform.frame_time());
             }
         }));
 
@@ -1839,13 +1861,134 @@ mod deferred_frame_tests {
         assert_eq!(window.frame_loop.get(), FrameLoop::NativeScheduled);
         window.frame_callback_fired(None);
         assert_eq!(window.scheduled_frame_at.get(), Some(signal_at));
-        assert_eq!(draws.get(), 0);
+        assert!(frame_times.borrow().is_empty());
 
         input_dispatched.set(true);
         event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
-        assert_eq!(draws.get(), 1);
+        assert_eq!(*frame_times.borrow(), [Some(signal_at)]);
         assert_eq!(window.scheduled_frame_at.get(), None);
         assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+        assert_eq!(
+            platform.frame_time(),
+            None,
+            "a parked window still reports the last frame's time"
+        );
+
+        // The next frame's time still never precedes the last one.
+        window.frame_loop.set(FrameLoop::AwaitingCallback);
+        window.frame_callback_fired(signal_at.checked_sub(Duration::from_millis(5)));
+        window.scheduled_frame_fired();
+        assert_eq!(*frame_times.borrow(), [Some(signal_at); 2]);
+        assert_eq!(platform.frame_time(), None);
+    }
+
+    /// Mounts a one-shot animation and a spring once the keyboard is in use.
+    struct KeyboardMotion {
+        one_shot: Rc<RefCell<Vec<f32>>>,
+        spring: Rc<RefCell<Vec<Pixels>>>,
+    }
+
+    impl gpui::Render for KeyboardMotion {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{AnimationExt as _, ParentElement as _, Styled as _};
+
+            if !window.last_input_was_keyboard() {
+                return gpui::div();
+            }
+            let one_shot = self.one_shot.clone();
+            let spring = self.spring.clone();
+            gpui::div()
+                .child(gpui::div().with_animation(
+                    "one-shot",
+                    gpui::Animation::new(Duration::from_millis(200)),
+                    move |this, progress| {
+                        one_shot.borrow_mut().push(progress);
+                        this
+                    },
+                ))
+                .child(
+                    gpui::div().with_spring(
+                        "spring",
+                        gpui::SpringAnimation::new(gpui::SpringConfig::new(100.0, 10.0, 1.0))
+                            .to(px(100.0))
+                            .from(px(0.0)),
+                        move |this, position| {
+                            spring.borrow_mut().push(position);
+                            this.left(position)
+                        },
+                    ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn motion_mounted_by_input_after_an_idle_second_starts_at_the_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _source) = frame_test_window(cx);
+        let platform = platform_window(&window);
+        let one_shot = Rc::new(RefCell::new(Vec::new()));
+        let spring = Rc::new(RefCell::new(Vec::new()));
+        let view = cx.add_window(|_, _| KeyboardMotion {
+            one_shot: one_shot.clone(),
+            spring: spring.clone(),
+        });
+
+        // Deliver this Wayland window's frames, input and frame time to the GPUI window.
+        window.callbacks.borrow_mut().request_frame = Some(Box::new({
+            let gpui_window = cx.test_window(view.into());
+            let platform = platform.clone();
+            move |options| {
+                gpui_window.set_frame_time(platform.frame_time());
+                gpui_window.simulate_frame_request(RequestFrameOptions {
+                    // Exempt from the inactive window throttle, which runs on real time.
+                    require_presentation: true,
+                    ..options
+                });
+            }
+        }));
+        window.callbacks.borrow_mut().input = Some(Box::new({
+            let mut gpui_window = cx.test_window(view.into());
+            move |input, _| {
+                gpui_window.set_frame_time(platform.frame_time());
+                gpui::DispatchEventResult {
+                    propagate: !gpui_window.simulate_input(input),
+                    ..Default::default()
+                }
+            }
+        }));
+        let run_frame = |at| {
+            window.frame_loop.set(FrameLoop::AwaitingCallback);
+            window.frame_callback_fired(Some(at));
+            window.scheduled_frame_fired();
+            assert_eq!(window.frame_loop.get(), FrameLoop::Parked);
+        };
+
+        window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent::default()));
+        run_frame(cx.executor().now());
+        assert!(one_shot.borrow().is_empty());
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("down").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }));
+        assert_eq!(one_shot.borrow().last(), Some(&0.0));
+        assert_eq!(spring.borrow().last(), Some(&px(0.0)));
+
+        cx.executor().advance_clock(Duration::from_millis(16));
+        run_frame(cx.executor().now());
+        let progress = *one_shot.borrow().last().unwrap();
+        let position = *spring.borrow().last().unwrap();
+        assert!(
+            progress > 0.0 && progress < 0.1 && position > px(0.0) && position < px(5.0),
+            "16 ms after the input the one-shot is at {progress} and the spring at {position:?}"
+        );
     }
 
     #[gpui::test]
@@ -2356,13 +2499,15 @@ impl WaylandWindowStatePtr {
             FrameRequestSource::NativeCallback => signal_at,
             FrameRequestSource::LocalSchedule => None,
         };
-        state.frame_time = Some(frame_target(
+        let target = frame_target(
             timing,
             clock_now,
             Instant::now(),
             callback_at,
-            state.frame_time,
-        ));
+            state.last_frame_time,
+        );
+        state.last_frame_time = Some(target);
+        state.frame_time = Some(target);
         // Resize can notify GPUI and re-enter the platform.
         let deferred = state.resize_throttle.begin_frame();
         if deferred != DeferredConfigure::default() {
@@ -2385,6 +2530,7 @@ impl WaylandWindowStatePtr {
 
         let Some(mut request_frame_callback) = self.callbacks.borrow_mut().request_frame.take()
         else {
+            self.state.borrow_mut().frame_time = None;
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -2401,6 +2547,8 @@ impl WaylandWindowStatePtr {
         self.update_ime_enabled();
 
         self.complete_frame();
+        // Input can draw before the next frame, and must not see this frame's time.
+        self.state.borrow_mut().frame_time = None;
     }
 
     fn complete_frame(&self) {
@@ -2608,7 +2756,7 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
-    fn request_redraw(&self) {
+    pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
     }
@@ -2657,20 +2805,27 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
-                    let got_unmaximized = state.maximized && !configure.maximized;
+                    let was_maximized = state.maximized;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
-                    let visibility_changed = state.visibility != configure.visibility;
-                    state.visibility = configure.visibility;
+                    let visibility_changed = {
+                        let state = &mut *state;
+                        update_visibility(&mut state.visibility, configure.visibility, || {
+                            // Not left to what the compositor kept while it was suspended.
+                            if let Some(renderer) = &mut state.renderer {
+                                renderer.invalidate_damage();
+                            }
+                        })
+                    };
                     if !configure.fullscreen && !configure.maximized {
-                        configure.size = if got_unmaximized {
-                            Some(state.window_bounds.size)
-                        } else {
+                        // Fall back to the saved outer size only when the compositor gave no
+                        // complete geometry.
+                        configure.size =
                             compute_outer_size(state.inset(), configure.size, state.tiling)
-                        };
+                                .or_else(|| was_maximized.then_some(state.window_bounds.size));
                     }
                     if configure.maximized || configure.fullscreen {
                         state.resize_throttle.pending = None;
@@ -3179,21 +3334,26 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn handle_input(&self, input: PlatformInput) {
-        self.handle_input_with_timestamp(input, None);
+    pub fn handle_input(&self, input: PlatformInput) -> gpui::DispatchEventResult {
+        self.handle_input_with_timestamp(input, None)
     }
 
-    pub fn handle_input_with_timestamp(&self, input: PlatformInput, timestamp_ms: Option<u32>) {
+    pub fn handle_input_with_timestamp(
+        &self,
+        input: PlatformInput,
+        timestamp_ms: Option<u32>,
+    ) -> gpui::DispatchEventResult {
         self.restart_failed_present(RetryWake::Demand);
+        let mut result = gpui::DispatchEventResult::default();
         if self.is_blocked() {
-            return;
+            return result;
         }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
-            let result = fun(input.clone(), timestamp_ms);
+            result = fun(input.clone(), timestamp_ms);
             self.callbacks.borrow_mut().input = Some(fun);
             if !result.propagate {
-                return;
+                return result;
             }
         }
         if let PlatformInput::KeyDown(event) = input
@@ -3207,6 +3367,7 @@ impl WaylandWindowStatePtr {
                 self.state.borrow_mut().input_handler = Some(input_handler);
             }
         }
+        result
     }
 
     pub fn set_focused(&self, focus: bool) {
@@ -3502,8 +3663,11 @@ impl PlatformWindow for WaylandWindow {
             // Without a recent press the compositor won't grant focus, but still request a
             // token: KWin and Mutter mark the window as demanding attention and end their
             // launch feedback once the token is passed to `activate`.
-            if let Some(context) = state.client.activation_context() {
-                token.set_serial(context.serial.as_raw(), &state.globals.seat);
+            if let (Some(context), Some(seat)) = (
+                state.client.activation_context(),
+                state.client.current_seat(),
+            ) {
+                token.set_serial(context.serial.as_raw(), &seat);
                 token.set_surface(&context.requesting_surface);
             } else {
                 token.set_surface(&state.surface);
@@ -3512,7 +3676,27 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn request_attention(&self) {}
+    fn request_attention(&self) {
+        let state = self.borrow();
+        if state.active {
+            return;
+        }
+        // A token asked for with no press's serial, as `activate` does when there was
+        // none: KWin and Mutter then mark the window as demanding attention instead of
+        // giving it focus. A serial from a recent press could let it take focus away from
+        // where the user is typing.
+        if let Some(activation) = &state.globals.activation {
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Window(state.surface.id()),
+            );
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(app_id);
+            }
+            token.set_surface(&state.surface);
+            token.commit();
+        }
+    }
 
     fn is_active(&self) -> bool {
         self.borrow().active
@@ -3526,9 +3710,15 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+            title.clone_into(&mut state.title);
         }
     }
 
@@ -3675,8 +3865,27 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
-        let _ = self.draw_with_feedback(scene);
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        self.submit_frame(scene).outcome()
+    }
+
+    fn trim_memory(&self, level: TrimLevel) {
+        if let Some(renderer) = &mut self.borrow_mut().renderer {
+            renderer.trim_memory(level);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        use anyhow::Context as _;
+
+        let mut state = self.borrow_mut();
+        let background = state.background_appearance;
+        state
+            .renderer
+            .as_mut()
+            .context("the window's renderer was dropped")?
+            .render_to_image(scene, background)
     }
 
     fn frame_feedback_supported(&self) -> bool {
@@ -3699,10 +3908,14 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {
+        self.submit_frame(scene).receipt()
+    }
+
+    fn submit_frame(&self, scene: &Scene) -> FrameSubmission {
         let mut guard = self.borrow_mut();
         let state = &mut *guard;
         let Some(renderer) = &mut state.renderer else {
-            return None;
+            return FrameSubmission::Failed;
         };
 
         if renderer.device_lost() {
@@ -3727,14 +3940,14 @@ impl PlatformWindow for WaylandWindow {
             state.present_failures.failed();
             state.last_present_failure = Some(Instant::now());
             state.redraw_requested = true;
-            return None;
+            return FrameSubmission::Failed;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
         state.request_frame_callback();
         let Some(renderer) = &mut state.renderer else {
-            return None;
+            return FrameSubmission::Failed;
         };
         // The present's commit carries this feedback; it counts only if the present succeeds.
         let frame_feedback = state.globals.presentation.as_ref().map(|presentation| {
@@ -3788,7 +4001,11 @@ impl PlatformWindow for WaylandWindow {
         if let Some((client, surface_id)) = recovered {
             client.retry_failed_presents_except(&surface_id);
         }
-        receipt
+        if presented {
+            FrameSubmission::Presented(receipt)
+        } else {
+            FrameSubmission::Failed
+        }
     }
 
     fn schedule_frame(&self) {
@@ -3803,20 +4020,22 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().frame_presented = Some(callback);
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         match &self.borrow().renderer {
             Some(renderer) => renderer.sprite_atlas().clone(),
             // GPUI asks again after `finish_opening`, and paints nothing before it.
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         }
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let (Some(toplevel), Some(seat)) =
+            (state.surface_state.toplevel(), state.client.current_seat())
+        {
             toplevel.show_window_menu(
-                &state.globals.seat,
+                &seat,
                 serial.as_raw(),
                 f32::from(position.x) as i32,
                 f32::from(position.y) as i32,
@@ -3827,8 +4046,10 @@ impl PlatformWindow for WaylandWindow {
     fn start_window_move(&self) {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
-        if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel._move(&state.globals.seat, serial.as_raw());
+        if let (Some(toplevel), Some(seat)) =
+            (state.surface_state.toplevel(), state.client.current_seat())
+        {
+            toplevel._move(&seat, serial.as_raw());
         }
     }
 
@@ -3855,9 +4076,11 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {
         let state = self.borrow();
-        if let Some(toplevel) = state.surface_state.toplevel() {
+        if let (Some(toplevel), Some(seat)) =
+            (state.surface_state.toplevel(), state.client.current_seat())
+        {
             toplevel.resize(
-                &state.globals.seat,
+                &seat,
                 state.client.get_serial(SerialKind::MousePress).as_raw(),
                 edge.to_xdg(),
             )

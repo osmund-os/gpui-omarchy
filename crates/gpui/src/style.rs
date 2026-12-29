@@ -46,7 +46,13 @@ impl ObjectFit {
         bounds: Bounds<Pixels>,
         image_size: Size<DevicePixels>,
     ) -> Bounds<Pixels> {
-        let image_size = image_size.map(|dimension| Pixels::from(u32::from(dimension)));
+        self.fit(
+            bounds,
+            image_size.map(|dimension| Pixels::from(u32::from(dimension))),
+        )
+    }
+
+    pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
         let image_ratio = image_size.width / image_size.height;
         let bounds_ratio = bounds.size.width / bounds.size.height;
 
@@ -291,6 +297,9 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// The standard deviation of the blur behind the element, like CSS `backdrop-filter: blur()`
+    pub backdrop_blur: Option<Pixels>,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -402,7 +411,7 @@ pub enum WhiteSpace {
     Nowrap,
 }
 
-/// How to truncate text that overflows the width of the element
+/// How to display text that overflows the width of the element
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum TextOverflow {
     /// Truncate the text at the end when it doesn't fit, and represent this truncation by
@@ -416,6 +425,18 @@ pub enum TextOverflow {
     /// of the string (e.g., "long fi…name.rs"). Useful for filenames where both the prefix
     /// and the extension are important context.
     TruncateMiddle(SharedString),
+    /// Keep the full text, clip it to the available width and fade any overflowing edge.
+    Fade(Pixels),
+}
+
+/// Which vertical font metrics to center in a line box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TextTrim {
+    /// Center the font's ascent and descent.
+    #[default]
+    None,
+    /// Center the cap-height box, falling back to the full metrics if unavailable.
+    Cap,
 }
 
 /// How to align text within the element
@@ -472,7 +493,10 @@ pub struct TextStyle {
     /// How to handle whitespace in the text
     pub white_space: WhiteSpace,
 
-    /// The text should be truncated if it overflows the width of the element
+    /// Which vertical font metrics to center in each line.
+    pub text_trim: TextTrim,
+
+    /// How to display text that overflows the width of the element.
     pub text_overflow: Option<TextOverflow>,
 
     /// How the text should be aligned within the element
@@ -498,6 +522,7 @@ impl Default for TextStyle {
             underline: None,
             strikethrough: None,
             white_space: WhiteSpace::Normal,
+            text_trim: TextTrim::None,
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
@@ -708,6 +733,11 @@ impl Style {
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
 
+        // The element's own shadow isn't part of what is behind it.
+        if let Some(radius) = self.backdrop_blur {
+            window.paint_backdrop_blur(bounds, corner_radii, radius);
+        }
+
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
         let background_color = self.background.as_ref().and_then(Fill::color);
@@ -806,6 +836,7 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            backdrop_blur: None,
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

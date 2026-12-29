@@ -1,12 +1,15 @@
 mod dispatcher;
 mod display_connection;
-mod headless;
 mod keyboard;
+#[cfg(target_os = "linux")]
+mod memory_pressure;
 mod platform;
 #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 mod power;
 mod system_notifications;
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(test, any(feature = "notifications", feature = "xdg-portal")))]
+mod test_bus;
+#[cfg(feature = "text-system")]
 mod text_system;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod transfer;
@@ -20,10 +23,9 @@ mod xdg_desktop_portal;
 
 pub use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
-pub(crate) use headless::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "text-system")]
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]
 pub(crate) use wayland::*;
@@ -45,6 +47,18 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
     } else {
         linux_platform(WindowingModes::all())
     }
+}
+
+/// Returns a platform for `gpui::VisualTestAppContext`, already able to open windows: on the
+/// display server the process environment names, or offscreen if it names none or
+/// `GPUI_HEADLESS_BACKEND` is set.
+///
+/// # Panics
+///
+/// Panics if the display server can't be reached.
+#[cfg(feature = "test-support")]
+pub fn visual_test_platform() -> Rc<dyn gpui::Platform> {
+    Rc::new(LinuxPlatform::for_visual_test())
 }
 
 /// Returns a platform that may switch among `allowed_modes`.
@@ -89,8 +103,15 @@ pub fn prewarm_gpu() {
     }
 }
 
-/// Resolves a fontconfig family query through the prewarmed process fontconfig.
+/// Resolves a fontconfig family query through the prewarmed process fontconfig, or returns `None`
+/// without the `text-system` feature.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn match_fontconfig_family(query: &str) -> Option<String> {
-    gpui_renderer_wgpu::match_fontconfig_family(query)
+    cfg_select! {
+        feature = "text-system" => gpui_renderer_wgpu::match_fontconfig_family(query),
+        _ => {
+            _ = query;
+            None
+        }
+    }
 }

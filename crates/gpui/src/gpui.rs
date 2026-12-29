@@ -30,14 +30,19 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+mod backdrop_blur;
 mod bounds_tree;
 mod color;
+#[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
+mod dev_state;
 mod element;
 mod elements;
 mod executor;
+mod file_system;
 mod geometry;
 mod gestures;
 mod global;
+mod image_format;
 mod input;
 mod inspector;
 mod interactive;
@@ -49,6 +54,7 @@ mod path_builder;
 mod path_winding;
 mod platform;
 mod platform_scheduler;
+mod rest;
 mod scene;
 mod shared_uri;
 mod spring;
@@ -77,6 +83,7 @@ mod hot_reload;
     test,
     target_os = "windows",
     target_os = "linux",
+    target_os = "freebsd",
     target_family = "wasm",
     feature = "test-support",
     feature = "bench-support"
@@ -111,7 +118,12 @@ pub mod private {
     pub use serde_json;
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_family = "wasm"
+))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
@@ -120,6 +132,7 @@ pub use anyhow::Result;
 pub use app::*;
 pub use asset_cache::*;
 pub use assets::*;
+pub use backdrop_blur::*;
 pub use color::*;
 pub use element::*;
 pub use elements::*;
@@ -130,8 +143,11 @@ pub use global::*;
 pub use gpui_macros::{
     AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
 };
+/// Monotonic time used by GPUI frame and executor clocks.
+pub use gpui_scheduler::Instant;
 pub use gpui_shared_string::*;
 pub use gpui_util::arc_cow::ArcCow;
+pub use image_format::*;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
@@ -141,6 +157,8 @@ pub(crate) use path_winding::*;
 pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
+#[doc(hidden)]
+pub use rest::{HighWater, TrimBuffer, TrimLevel, trim_buffer};
 pub use scene::*;
 pub use shared_uri::*;
 pub use spring::*;
@@ -169,6 +187,18 @@ mod seal {
     /// A mechanism for restricting implementations of a trait to only those in GPUI.
     /// See: <https://predr.ag/blog/definitive-guide-to-sealed-traits-in-rust/>
     pub trait Sealed {}
+}
+
+/// A group identifier and its style refinement.
+#[deprecated(
+    since = "0.4.0",
+    note = "use the group styling methods on elements instead"
+)]
+pub struct GroupStyle {
+    /// The identifier for this group.
+    pub group: SharedString,
+    /// The style applied to the group's children.
+    pub style: Box<StyleRefinement>,
 }
 
 /// The context trait, allows the different contexts in GPUI to be used

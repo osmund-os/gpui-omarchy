@@ -1088,23 +1088,24 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> DrawOutcome {
         self.state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        DrawOutcome::Presented
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<BgraImage> {
         self.state
             .renderer
             .borrow_mut()
             .render_to_image(scene, self.state.background_appearance.get())
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.state.renderer.borrow().sprite_atlas()
     }
 

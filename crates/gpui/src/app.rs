@@ -42,7 +42,7 @@ use smallvec::SmallVec;
 pub use test_app::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -53,17 +53,18 @@ use crate::{
     Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
     AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
     BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
-    FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
+    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileDropEvent,
+    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
+    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
     ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
     WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
+    rest::{self, HeapTrim},
 };
 
 mod async_context;
@@ -73,11 +74,12 @@ mod context;
 mod entity_map;
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
+mod memory;
 #[cfg(any(test, feature = "test-support"))]
 mod test_app;
 #[cfg(any(test, feature = "test-support"))]
 mod test_context;
-#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test_context;
 
 /// The duration for which native applications wait for futures returned from
@@ -272,7 +274,8 @@ impl Application {
         let mut context_lock = self.0.borrow_mut();
         let asset_source = Arc::new(asset_source);
         context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer = SvgRenderer::new(asset_source);
+        context_lock.svg_renderer =
+            SvgRenderer::with_text_system(asset_source, context_lock.text_system.clone());
         drop(context_lock);
         self
     }
@@ -280,6 +283,21 @@ impl Application {
     /// Configures arguments to pass when restarting the application.
     pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
         self.0.borrow_mut().restart_arguments = arguments;
+        self
+    }
+
+    /// Replaces the raster decoder for resources and in-memory images.
+    pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
+        self.0.borrow_mut().image_decoder = decoder;
+        self
+    }
+
+    /// Prefers these clipboard image representations without filtering other formats.
+    pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
+        self.0
+            .borrow()
+            .platform
+            .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
         self
     }
 
@@ -948,7 +966,16 @@ impl GpuiMode {
     }
 }
 
+/// Names the active drag, also while a draw has it out of `App::active_drag`.
+struct ActiveDragSession {
+    id: u64,
+    /// The window that the platform dragged files into; `None` for a drag that began in the app.
+    receiving_window: Option<WindowId>,
+}
+
 struct PlatformOwnedDrag {
+    /// The drag that the platform took. Another active drag is not the platform's to drop or end.
+    id: u64,
     source_window: WindowId,
     state: PlatformOwnedDragState,
     // The platform draws the payload's image under the pointer, so the window does not draw the drag view too.
@@ -966,12 +993,16 @@ enum PlatformOwnedDragState {
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
 pub struct App {
+    #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
+    pub(crate) dev_state: crate::dev_state::DevState,
     pub(crate) this: Weak<AppCell>,
     pub(crate) platform: Rc<dyn Platform>,
     text_system: Arc<TextSystem>,
 
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
+    active_drag_session: Option<ActiveDragSession>,
+    last_drag_id: u64,
     platform_owned_drag: Option<PlatformOwnedDrag>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
@@ -1023,6 +1054,12 @@ pub struct App {
     pub(crate) element_arena: Rc<RefCell<Arena>>,
     /// Per-App event arena.
     pub(crate) event_arena: Arena,
+    /// Whether windows give memory back while they rest; see [`crate::rest`].
+    pub(crate) reclaims_memory: bool,
+    trim_timer: memory::TrimTimer,
+    heap_trim: HeapTrim,
+    #[cfg(any(test, feature = "test-support"))]
+    effect_flushes: usize,
 
     // Drop globals last. We need to ensure all tasks owned by entities and
     // callbacks are marked cancelled at this point as this will also shutdown
@@ -1033,7 +1070,9 @@ pub struct App {
     // assets
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
+    image_decoder: Arc<dyn crate::ImageDecoder>,
     pub(crate) svg_renderer: SvgRenderer,
+    file_system: Arc<dyn crate::file_system::FileSystem>,
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
@@ -1111,22 +1150,30 @@ impl App {
         let app = Rc::new_cyclic(|this| AppCell {
             borrow_origin: Cell::new(None),
             app: RefCell::new(App {
+                #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
+                dev_state: Default::default(),
                 this: this.clone(),
                 platform: platform.clone(),
-                text_system,
+                text_system: text_system.clone(),
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 active_drag: None,
+                active_drag_session: None,
+                last_drag_id: 0,
                 platform_owned_drag: None,
+                image_decoder: Arc::new(crate::DefaultImageDecoder),
+                file_system: Arc::new(crate::file_system::LocalFileSystem::new(
+                    background_executor.clone(),
+                )),
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
                 foreground_journal,
                 #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
                 hang_monitor: None,
-                svg_renderer: SvgRenderer::new(asset_source.clone()),
+                svg_renderer: SvgRenderer::with_text_system(asset_source.clone(), text_system),
                 loading_assets: Default::default(),
                 asset_source,
                 http_client,
@@ -1187,6 +1234,13 @@ impl App {
                 name: None,
                 element_arena: Rc::new(RefCell::new(Arena::new(1024 * 1024))),
                 event_arena: Arena::new(1024 * 1024),
+                reclaims_memory: rest::reclaim_enabled(
+                    std::env::var_os(rest::DISABLE_RECLAIM_VARIABLE).as_deref(),
+                ),
+                trim_timer: memory::TrimTimer::default(),
+                heap_trim: HeapTrim::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                effect_flushes: 0,
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
@@ -1290,6 +1344,7 @@ impl App {
                         cx.memory_warning_observers
                             .clone()
                             .retain(|callback| callback(cx));
+                        cx.reclaim_under_pressure();
                     });
                 }
             }
@@ -1461,11 +1516,12 @@ impl App {
 
     /// Switches the platform between headless and windowed modes.
     ///
-    /// On Linux, headless means no display server: windows opened afterwards lay out and handle
-    /// input but draw nothing. Windowed, the platform connects to the display server the
-    /// environment names. On macOS, the modes set the [`ActivationPolicy`]: headless is
-    /// `Accessory` (no Dock icon or menu bar) and windowed is `Regular`. Switching to windowed
-    /// doesn't activate the app: call [`App::activate`] for that.
+    /// On Linux, headless means no display server: windows opened afterwards lay out and run
+    /// frames on a timer but show nothing and receive no input from the system. Use
+    /// [`Window::dispatch_event`] to send them input. Windowed, the platform connects to the
+    /// display server the environment names. On macOS, the modes set the [`ActivationPolicy`]:
+    /// headless is `Accessory` (no Dock icon or menu bar) and windowed is `Regular`. Switching to
+    /// windowed doesn't activate the app: call [`App::activate`] for that.
     ///
     /// The returned task resolves once the switch has been applied. It fails if the platform is
     /// already in the requested mode (switching to another display server means going headless
@@ -1720,6 +1776,30 @@ impl App {
             .collect()
     }
 
+    /// Calls [`Window::reserve_frame_statistics`] on every open window, except one that is being
+    /// updated. This is a single pass that runs no effects, and nothing at all without the
+    /// `profiler` feature.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub fn reserve_all_window_frame_statistics(&mut self) {
+        #[cfg(feature = "profiler")]
+        for window in self.windows.values_mut().flatten() {
+            window.reserve_frame_statistics();
+        }
+    }
+
+    /// How often an update has ended and run its effects, which visits every window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn effect_flushes(&self) -> usize {
+        self.effect_flushes
+    }
+
+    /// Turns the trims of idle, hidden, and pressured windows on or off, as
+    /// `GPUI_DISABLE_MEMORY_RECLAIM` does. Call it before the first window opens.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_reclaims_memory(&mut self, reclaims_memory: bool) {
+        self.reclaims_memory = reclaims_memory;
+    }
+
     /// Returns the window handles ordered by their appearance on screen, front to back.
     ///
     /// The first window in the returned list is the active/topmost window of the application.
@@ -1821,7 +1901,7 @@ impl App {
                     // A window whose size the compositor still has to choose would never show that
                     // frame. Its first frame request draws it instead, at the size it is shown at.
                     if !window.defer_first_draw() {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                     }
 
                     cx.window_handles.insert(id, window.handle);
@@ -1864,18 +1944,6 @@ impl App {
     /// Returns the primary display that will be used for new windows.
     pub fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.platform.primary_display()
-    }
-
-    /// Returns whether `screen_capture_sources` may work.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
-    }
-
-    /// Returns a list of available screen capture sources.
-    pub fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        self.platform.screen_capture_sources()
     }
 
     /// Returns the display with the given ID, if one exists.
@@ -2056,8 +2124,10 @@ impl App {
             }))
     }
 
-    /// Observes mobile memory-pressure warnings so applications can release
-    /// expendable caches. Dropping the subscription removes the observer.
+    /// Observes memory-pressure warnings so applications can release expendable caches. iOS,
+    /// Android and Linux send them, and Linux repeats one at most every 10 seconds while memory
+    /// stays low. Windows trim their own buffers a second later. Dropping the subscription removes
+    /// the observer.
     pub fn on_memory_warning(&self, mut callback: impl FnMut(&mut App) + 'static) -> Subscription {
         self.memory_warning_observers.insert(Box::new(move |cx| {
             callback(cx);
@@ -2389,6 +2459,17 @@ impl App {
         self.restart_arguments = arguments;
     }
 
+    /// The raster decoder used for this application's image assets.
+    pub fn image_decoder(&self) -> &Arc<dyn crate::ImageDecoder> {
+        &self.image_decoder
+    }
+
+    /// Installs a raster decoder before loading images in tests and benchmarks.
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    pub fn set_image_decoder(&mut self, decoder: Arc<dyn crate::ImageDecoder>) {
+        self.image_decoder = decoder;
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -2415,6 +2496,10 @@ impl App {
     /// reactivated.
     pub fn set_activation_policy(&mut self, policy: ActivationPolicy) {
         self.platform.set_activation_policy(policy);
+    }
+
+    pub(crate) fn file_system(&self) -> &Arc<dyn crate::file_system::FileSystem> {
+        &self.file_system
     }
 
     /// Returns the SVG renderer used by the application.
@@ -2444,73 +2529,83 @@ impl App {
     /// such as notifying observers, emitting events, etc. Effects can themselves
     /// cause effects, so we continue looping until all effects are processed.
     fn flush_effects(&mut self) {
-        loop {
-            self.release_dropped_entities();
-            self.release_dropped_focus_handles();
-            if let Some(effect) = self.pending_effects.pop_front() {
-                match effect {
-                    Effect::Notify { emitter } => {
-                        self.apply_notify_effect(emitter);
-                    }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.effect_flushes += 1;
+        }
+        self.event_arena.begin_scope();
+        {
+            let mut this = DropGuard::new(&mut *self, |app| app.event_arena.end_scope());
+            loop {
+                this.release_dropped_entities();
+                this.release_dropped_focus_handles();
+                if let Some(effect) = this.pending_effects.pop_front() {
+                    match effect {
+                        Effect::Notify { emitter } => {
+                            this.apply_notify_effect(emitter);
+                        }
 
-                    Effect::Emit {
-                        emitter,
-                        event_type,
-                        event,
-                    } => self.apply_emit_effect(emitter, event_type, &*event),
+                        Effect::Emit {
+                            emitter,
+                            event_type,
+                            event,
+                        } => this.apply_emit_effect(emitter, event_type, &*event),
 
-                    Effect::RefreshWindows => {
-                        self.apply_refresh_effect();
-                    }
+                        Effect::RefreshWindows => {
+                            this.apply_refresh_effect();
+                        }
 
-                    Effect::NotifyGlobalObservers { global_type } => {
-                        self.apply_notify_global_observers_effect(global_type);
-                    }
+                        Effect::NotifyGlobalObservers { global_type } => {
+                            this.apply_notify_global_observers_effect(global_type);
+                        }
 
-                    Effect::Defer { callback } => {
-                        self.apply_defer_effect(callback);
+                        Effect::Defer { callback } => {
+                            this.apply_defer_effect(callback);
+                        }
+                        Effect::EntityCreated {
+                            entity,
+                            tid,
+                            window,
+                        } => {
+                            this.apply_entity_created_effect(entity, tid, window);
+                        }
                     }
-                    Effect::EntityCreated {
-                        entity,
-                        tid,
-                        window,
-                    } => {
-                        self.apply_entity_created_effect(entity, tid, window);
-                    }
-                }
-            } else {
-                #[cfg(any(test, feature = "test-support"))]
-                if matches!(self.mode, GpuiMode::Test { .. }) {
-                    for window in self
-                        .windows
-                        .values()
-                        .filter_map(|window| {
-                            let window = window.as_deref()?;
-                            window.invalidator.is_dirty().then_some(window.handle)
-                        })
-                        .collect::<Vec<_>>()
-                    {
-                        self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
-                    }
-                }
-
-                if self.pending_effects.is_empty() {
-                    for window in self.windows.values_mut().flatten() {
-                        window.reap_dropped_images();
-                        if window.invalidator.is_dirty()
-                            || window.needs_present.get()
-                            || !window.next_frame_callbacks.borrow().is_empty()
+                } else {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if matches!(this.mode, GpuiMode::Test { .. }) {
+                        for window in this
+                            .windows
+                            .values()
+                            .filter_map(|window| {
+                                let window = window.as_deref()?;
+                                window.invalidator.is_dirty().then_some(window.handle)
+                            })
+                            .collect::<Vec<_>>()
                         {
-                            window.platform_window.schedule_frame();
+                            this.update_window(window, |_, window, cx| window.draw(cx))
+                                .unwrap();
                         }
                     }
 
-                    self.event_arena.clear();
-                    break;
+                    if this.pending_effects.is_empty() {
+                        for window in this.windows.values_mut().flatten() {
+                            window.reap_dropped_images();
+                            // The platform already paces retries for a deferred scene.
+                            if window.invalidator.is_dirty()
+                                || window.needs_present.get()
+                                    == crate::window::PendingPresentation::Ready
+                                || !window.next_frame_callbacks.borrow().is_empty()
+                            {
+                                window.platform_window.schedule_frame();
+                            }
+                        }
+
+                        break;
+                    }
                 }
             }
         }
+        self.event_arena.clear();
     }
 
     /// Repeatedly called during `flush_effects` to release any entities whose
@@ -3317,6 +3412,7 @@ impl App {
     }
 
     /// Starts an in-app drag without a pointer gesture; it drops through `on_drop::<T>` like a pointer drag.
+    /// It replaces the active drag. If the platform still drags the old one, that can neither drop nor end the new one.
     pub fn start_drag<T: 'static, W: Render>(
         &mut self,
         value: T,
@@ -3324,7 +3420,7 @@ impl App {
         cursor_offset: Point<Pixels>,
         external_payload: Option<ExternalDragPayloadSource>,
     ) {
-        self.active_drag = Some(AnyDrag {
+        self.begin_drag(AnyDrag {
             view: view.into(),
             value: Arc::new(value),
             cursor_offset,
@@ -3334,16 +3430,84 @@ impl App {
         });
     }
 
+    /// Makes `drag`, which began in the app, the active drag. The platform's drag loses its claim to the slot.
+    pub(crate) fn begin_drag(&mut self, drag: AnyDrag) {
+        self.platform_owned_drag = None;
+        self.activate_drag(drag, None);
+    }
+
+    /// Whether the platform's drag, not another one, is what `event` moves, drops or ends in `window`.
+    /// An entering drag is first given its place: the app's own drag is restored, or the active drag makes way for files.
+    pub(crate) fn admit_file_drop(&mut self, event: &FileDropEvent, window: WindowId) -> bool {
+        match event {
+            FileDropEvent::OwnDragEntered { .. } => {
+                self.platform_drag_restored_in(window)
+                    || self.restore_platform_drag(window)
+                    || self.make_way_for_files()
+            }
+            FileDropEvent::Entered { .. } => self.make_way_for_files(),
+            FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. } => {
+                self.platform_may_drop_in(window)
+            }
+            FileDropEvent::Exited | FileDropEvent::Ended => true,
+        }
+    }
+
+    /// Whether files from the platform may become the active drag. They never replace a drag that began in the app.
+    fn make_way_for_files(&mut self) -> bool {
+        // The platform's own drag left its source window, maybe before that window heard of it.
+        if let Some(source) = self.platform_owned_drag.as_ref().map(|d| d.source_window)
+            && self.platform_drag_restored_in(source)
+            && !self.hand_restored_drag_to_platform(source)
+        {
+            // A draw has the payload out of its slot, so the drag cannot wait for its return and ends here.
+            self.platform_owned_drag = None;
+            self.active_drag_session = None;
+        }
+        self.active_drag_session
+            .as_ref()
+            .is_none_or(|session| session.receiving_window.is_some())
+    }
+
+    /// Makes admitted files that the platform dragged into `window` the active drag.
+    /// They may be this app's own platform drag over another window, so a suspended drag stays with the platform.
+    pub(crate) fn begin_incoming_drag(&mut self, drag: AnyDrag, window: WindowId) {
+        self.activate_drag(drag, Some(window));
+    }
+
+    fn activate_drag(&mut self, drag: AnyDrag, receiving_window: Option<WindowId>) {
+        self.last_drag_id += 1;
+        self.active_drag_session = Some(ActiveDragSession {
+            id: self.last_drag_id,
+            receiving_window,
+        });
+        self.active_drag = Some(drag);
+    }
+
+    /// The ID of the active drag, also while a draw has it out of its slot. No two drags share an ID.
+    pub(crate) fn active_drag_id(&self) -> Option<u64> {
+        self.active_drag_session.as_ref().map(|session| session.id)
+    }
+
+    /// Takes the active drag if it is still the one that `id` names.
+    pub(crate) fn take_active_drag(&mut self, id: Option<u64>) -> Option<AnyDrag> {
+        if self.active_drag_id() != id {
+            return None;
+        }
+        self.active_drag_session = None;
+        self.active_drag.take()
+    }
+
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if self.active_drag.is_some() {
-            self.active_drag = None;
-            self.forget_restored_platform_drag(window.window_handle().window_id());
-            window.refresh();
-            true
-        } else {
-            false
-        }
+        let Some(session) = self.active_drag_session.take() else {
+            return false;
+        };
+        self.active_drag = None;
+        self.platform_owned_drag
+            .take_if(|drag| drag.id == session.id);
+        window.refresh();
+        true
     }
 
     pub(crate) fn hand_active_drag_to_platform(
@@ -3351,10 +3515,15 @@ impl App {
         source_window: WindowId,
         image: bool,
     ) -> bool {
+        let Some(id) = self.active_drag_id() else {
+            return false;
+        };
         let Some(drag) = self.active_drag.take() else {
             return false;
         };
+        self.active_drag_session = None;
         self.platform_owned_drag = Some(PlatformOwnedDrag {
+            id,
             source_window,
             state: PlatformOwnedDragState::Suspended(drag),
             image,
@@ -3368,10 +3537,11 @@ impl App {
         source_window: WindowId,
         image: bool,
     ) -> bool {
-        if self.active_drag.is_none() {
+        let Some(id) = self.active_drag_id() else {
             return false;
-        }
+        };
         self.platform_owned_drag = Some(PlatformOwnedDrag {
+            id,
             source_window,
             state: PlatformOwnedDragState::RestoredInSourceWindow,
             image,
@@ -3390,11 +3560,21 @@ impl App {
 
     /// Whether this window's active drag is a platform drag restored in its source window.
     pub(crate) fn platform_drag_restored_in(&self, window: WindowId) -> bool {
-        self.active_drag.is_some()
-            && self.platform_owned_drag.as_ref().is_some_and(|drag| {
-                drag.source_window == window
-                    && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-            })
+        self.platform_owned_drag.as_ref().is_some_and(|drag| {
+            drag.source_window == window
+                && self.active_drag_id() == Some(drag.id)
+                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
+        })
+    }
+
+    /// Whether the platform may move or drop the active drag in `window`: that drag is the platform's own.
+    /// Without an active drag it may not, because the app declined the platform's files or already ended them.
+    fn platform_may_drop_in(&self, window: WindowId) -> bool {
+        self.platform_drag_restored_in(window)
+            || self
+                .active_drag_session
+                .as_ref()
+                .is_some_and(|session| session.receiving_window == Some(window))
     }
 
     /// Whether the platform already draws this window's active drag image.
@@ -3421,35 +3601,57 @@ impl App {
         let PlatformOwnedDragState::Suspended(drag) = state else {
             return false;
         };
+        self.active_drag_session = Some(ActiveDragSession {
+            id: platform_drag.id,
+            receiving_window: None,
+        });
         self.active_drag = Some(drag);
         true
     }
 
     pub(crate) fn hand_restored_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self.platform_owned_drag.as_mut().filter(|drag| {
-            drag.source_window == source_window
-                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-        }) else {
+        if !self.platform_drag_restored_in(source_window) {
             return false;
-        };
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        platform_drag.state = PlatformOwnedDragState::Suspended(drag);
-        true
+        }
+        let image = self.platform_draws_drag_in(source_window);
+        self.hand_active_drag_to_platform(source_window, image)
     }
 
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
+        let Some(ended) = self
             .platform_owned_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
+            .take_if(|drag| drag.source_window == source_window)
+        else {
             return false;
-        }
-        self.platform_owned_drag = None;
-        self.active_drag = None;
+        };
+        self.take_active_drag(Some(ended.id));
         true
+    }
+
+    /// Forgets the files that the platform dragged into `window`, because they left it or it closes.
+    pub(crate) fn end_incoming_drag(&mut self, window: WindowId) {
+        if self
+            .active_drag_session
+            .take_if(|session| session.receiving_window == Some(window))
+            .is_some()
+        {
+            self.active_drag = None;
+        }
+    }
+
+    /// Calls `f` with the active drag out of its slot, so that `f` can use the app, then puts it back.
+    /// Only the drag that is still active goes back, not one that `f` ended, replaced, or handed to the platform.
+    pub(crate) fn with_active_drag<R>(
+        &mut self,
+        f: impl FnOnce(&AnyDrag, &mut Self) -> R,
+    ) -> Option<R> {
+        let id = self.active_drag_id();
+        let drag = self.active_drag.take()?;
+        let result = f(&drag, self);
+        if self.active_drag_id() == id && self.active_drag.is_none() {
+            self.active_drag = Some(drag);
+        }
+        Some(result)
     }
 
     /// Sets the cursor style for the currently active drag operation.
@@ -3596,7 +3798,7 @@ impl App {
         self.platform.can_select_mixed_files_and_dirs()
     }
 
-    /// Removes an image from the sprite atlas on all windows.
+    /// Requests removal of an image from the sprite atlas on all windows.
     ///
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.
@@ -3669,6 +3871,7 @@ impl App {
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 if window.removed {
                     cx.end_platform_drag(window_id);
+                    cx.end_incoming_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
@@ -4479,5 +4682,46 @@ mod test {
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[gpui::test]
+    fn shutdown_during_emit_keeps_event_alive(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Emitter;
+        struct Payload(Rc<Cell<bool>>);
+        impl crate::EventEmitter<Payload> for Emitter {}
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(false));
+        let second_called = Rc::new(Cell::new(false));
+        let emitter = cx.new(|_| Emitter);
+        cx.update(|cx| {
+            let first_dropped = dropped.clone();
+            cx.subscribe(&emitter, move |_, _: &Payload, cx| {
+                cx.shutdown();
+                assert!(
+                    !first_dropped.get(),
+                    "event dropped before the enclosing flush ended"
+                );
+            })
+            .detach();
+
+            let second_dropped = dropped.clone();
+            let second_called = second_called.clone();
+            cx.subscribe(&emitter, move |_, _: &Payload, _| {
+                assert!(!second_dropped.get());
+                second_called.set(true);
+            })
+            .detach();
+
+            emitter.update(cx, |_, cx| cx.emit(Payload(dropped.clone())));
+        });
+        assert!(second_called.get());
+        assert!(dropped.get(), "event still live after the enclosing flush");
     }
 }

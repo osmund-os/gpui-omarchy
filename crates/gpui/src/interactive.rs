@@ -639,10 +639,12 @@ impl ScrollDelta {
         }
     }
 
-    /// Combines two scroll deltas into one.
-    /// If the signs of the deltas are the same (both positive or both negative),
-    /// the deltas are added together. If the signs are opposite, the second delta
-    /// (other) is used, effectively overriding the first delta.
+    /// Adds same-sign deltas per axis, keeping only the newer value on a sign change.
+    /// If the units differ, returns `other`.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `pixel_delta` and apply each scroll event individually instead"
+    )]
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
@@ -856,6 +858,14 @@ impl Render for ExternalPaths {
 pub enum FileDropEvent {
     /// The files have entered the window.
     Entered {
+        /// The position of the mouse relative to the window.
+        position: Point<Pixels>,
+        /// The paths of the files that are being dragged.
+        paths: ExternalPaths,
+    },
+    /// The drag that this app gave to the platform has entered the window.
+    /// Its source window restores the original drag. Any other window gets the files.
+    OwnDragEntered {
         /// The position of the mouse relative to the window.
         position: Point<Pixels>,
         /// The paths of the files that are being dragged.

@@ -1,5 +1,7 @@
 use crate::linux::transfer::{self, BYTE_LIMIT, Cancel, TRANSFER_TIMEOUT, TYPE_LIMIT};
-use gpui::{ClipboardItem, ClipboardReadError, MimePayload, MimeRepresentation};
+use gpui::{
+    ClipboardImagePreferences, ClipboardItem, ClipboardReadError, MimePayload, MimeRepresentation,
+};
 use std::{
     fs::File,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
@@ -35,6 +37,21 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
         self.destroy();
     }
 }
+/// Starts the type that names one drag of a GPUI app. Readers skip `pid/` types, so nobody asks for its data.
+pub(crate) const DRAG_TOKEN: &str = "pid/drag/";
+
+/// Reads the number from a type that is exactly `DRAG_TOKEN` and 16 lowercase hex digits.
+fn drag_token(mime_type: &str) -> Option<u64> {
+    let digits = mime_type.strip_prefix(DRAG_TOKEN)?;
+    let exact = digits.len() == 16
+        && digits
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    exact
+        .then(|| u64::from_str_radix(digits, 16).ok())
+        .flatten()
+}
+
 struct OfferLife<T: ReceiveData>(T);
 impl<T: ReceiveData> Drop for OfferLife<T> {
     fn drop(&mut self) {
@@ -46,6 +63,8 @@ impl<T: ReceiveData> Drop for OfferLife<T> {
 pub(crate) struct DataOffer<T: ReceiveData> {
     pub inner: T,
     pub mime_types: Vec<String>,
+    // Kept apart from the types, which the app sees and which are limited in number.
+    pub drag_token: Option<u64>,
     // The actions a drag source allows, sent before Enter; None when the compositor never sent them.
     pub source_actions: Option<DndAction>,
     _life: Arc<OfferLife<T>>,
@@ -56,11 +75,14 @@ impl<T: ReceiveData> DataOffer<T> {
             _life: Arc::new(OfferLife(inner.clone())),
             inner,
             mime_types: Vec::new(),
+            drag_token: None,
             source_actions: None,
         }
     }
     pub fn add_mime_type(&mut self, mime_type: String) {
-        if mime_type.len() <= 4096
+        if let Some(token) = drag_token(&mime_type) {
+            self.drag_token = Some(token);
+        } else if mime_type.len() <= 4096
             && self.mime_types.len() < TYPE_LIMIT
             && !self.mime_types.contains(&mime_type)
         {
@@ -156,6 +178,7 @@ pub(crate) struct ReadRequest<T: ReceiveData> {
     pub _offer: DataOffer<T>,
     pub _permit: transfer::TransferPermit,
     pub slot: ReadSlot,
+    pub image_preferences: ClipboardImagePreferences,
 }
 impl<T: ReceiveData> ReadRequest<T> {
     pub fn run(self) -> Result<ReadCompletion, ClipboardReadError> {
@@ -170,7 +193,11 @@ impl<T: ReceiveData> ReadRequest<T> {
             representations.push(MimeRepresentation::new(mime, data));
         }
         transfer::check(&self.cancel, self.deadline)?;
-        let item = transfer::decode_offered(representations, self._offer.mime_types)?;
+        let item = transfer::decode_offered(
+            representations,
+            self._offer.mime_types,
+            &self.image_preferences,
+        )?;
         {
             let mut output = self.slot.0.lock().unwrap();
             transfer::check(&self.cancel, self.deadline)?;
@@ -275,6 +302,10 @@ impl<T: ReceiveData> Selection<T> {
         self.contents = None;
         self.offer = offer;
     }
+    pub fn invalidate(&mut self) {
+        self.latest_source = None;
+        self.set_offer(None);
+    }
     pub fn cancel_source(&mut self, source: &SourceData) -> bool {
         source.cancel.store(true, Ordering::Release);
         if self.latest_source.as_ref().map(|(id, _)| *id) != Some(source.generation) {
@@ -326,6 +357,7 @@ impl<T: ReceiveData> Selection<T> {
     pub fn prepare(
         &mut self,
         connection: &Connection,
+        image_preferences: ClipboardImagePreferences,
     ) -> Result<Option<ReadRequest<T>>, ClipboardReadError> {
         if self.receiving || self.ready().is_some() {
             return Ok(None);
@@ -333,7 +365,7 @@ impl<T: ReceiveData> Selection<T> {
         let Some(offer) = self.offer.clone() else {
             return Ok(None);
         };
-        let types = transfer::selected_types(&offer.mime_types, true);
+        let types = transfer::selected_types_with(&offer.mime_types, true, &image_preferences);
         if types.is_empty() {
             return Err(ClipboardReadError::UnsupportedContent);
         }
@@ -354,6 +386,7 @@ impl<T: ReceiveData> Selection<T> {
             _offer: offer,
             _permit: permit,
             slot,
+            image_preferences,
         }))
     }
 }
@@ -448,6 +481,33 @@ mod tests {
         assert_eq!(destroyed.get(), 0);
         drop(reader);
         assert_eq!(destroyed.get(), 1);
+    }
+    #[test]
+    fn only_an_exact_token_type_names_a_drag() {
+        let offer = |mime_type: String| {
+            let mut offer = DataOffer::new(FakeOffer {
+                destroyed: Rc::default(),
+            });
+            offer.add_mime_type(mime_type);
+            offer
+        };
+        let token = offer("pid/drag/0123456789abcdef".into());
+        assert!(token.drag_token.is_some());
+        assert!(token.mime_types.is_empty());
+        for other in [
+            "pid/drag/",
+            "pid/drag/0123456789abcde",
+            "pid/drag/0123456789abcdef0",
+            "pid/drag/0123456789ABCDEF",
+            "pid/drag/+123456789abcdef",
+        ] {
+            let offer = offer(other.into());
+            assert!(offer.drag_token.is_none(), "{other}");
+            assert_eq!(offer.mime_types, [other], "an ordinary type");
+        }
+        let long = offer(format!("pid/drag/{}", "0".repeat(4096)));
+        assert!(long.drag_token.is_none());
+        assert!(long.mime_types.is_empty(), "over the limit of one type");
     }
     #[test]
     fn old_source_cancellation_does_not_clear_a_new_selection() {
@@ -713,6 +773,7 @@ mod pending_read_tests {
             _offer: selection.offer.clone().unwrap(),
             _permit: pool.acquire().unwrap(),
             slot,
+            image_preferences: ClipboardImagePreferences::default(),
         }
         .run()
         .unwrap()
@@ -816,6 +877,7 @@ mod pending_read_tests {
                 _offer: selection.offer.clone().unwrap(),
                 _permit: permit.unwrap(),
                 slot: ReadSlot::default(),
+                image_preferences: ClipboardImagePreferences::default(),
             };
             awaiting_publication.push(request.run().unwrap());
         }

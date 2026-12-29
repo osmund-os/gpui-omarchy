@@ -1,4 +1,4 @@
-use std::{borrow::Cow, hint::black_box, sync::Arc, time::Duration};
+use std::{borrow::Cow, hint::black_box, rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
@@ -17,7 +17,7 @@ struct Entry {
 
 struct Fixture {
     renderer: Box<dyn PlatformHeadlessRenderer>,
-    atlas: Arc<dyn PlatformAtlas>,
+    atlas: Rc<dyn PlatformAtlas>,
     dimensions: Size<DevicePixels>,
     seed: Entry,
     entries: Vec<Entry>,
@@ -223,6 +223,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
     let mut scene = Scene::default();
     match tile.texture_id.kind {
         AtlasTextureKind::Monochrome => scene.insert_primitive(MonochromeSprite {
+            edge_fade: [0.; 4],
             order: 0,
             animation: gpui::SpriteAnimationId::NONE,
             tile,

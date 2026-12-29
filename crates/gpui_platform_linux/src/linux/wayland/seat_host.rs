@@ -12,7 +12,7 @@ impl SeatHost for WaylandClientStatePtr {
         let client = self.get_client();
         let state = client.borrow();
         (
-            seat == &state.wl_seat,
+            state.wl_seat_global.is_some() && seat == &state.wl_seat,
             Held {
                 keyboard: state.wl_keyboard.is_some(),
                 text_input: state.text_input.is_some(),
@@ -69,6 +69,8 @@ impl SeatHost for WaylandClientStatePtr {
             }
             Action::KeyboardLost => {
                 let focused = state.keyboard_focused_window.take();
+                state.modifiers = Modifiers::default();
+                state.capslock = Capslock::default();
                 state.repeat.current_id += 1;
                 state.enter_token.take();
                 state.clear_keyboard_composition();

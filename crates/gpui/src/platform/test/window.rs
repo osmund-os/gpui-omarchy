@@ -4,23 +4,23 @@ use crate::{
     NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton,
     RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform, TextInputConfiguration,
-    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    TextInputStateChange, TrimLevel, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
-#[cfg(any(test, feature = "test-support"))]
-use image::RgbaImage;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
-    sync::{self, Arc},
 };
 
 pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    #[cfg(test)]
+    a11y_tree_updates: usize,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -29,8 +29,7 @@ pub(crate) struct TestWindowState {
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
-    // TODO: Replace with `Rc`
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
@@ -42,6 +41,7 @@ pub(crate) struct TestWindowState {
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    subpixel_rendering_supported: bool,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
@@ -58,6 +58,7 @@ pub(crate) struct TestWindowState {
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     first_draw_needed_callback: Option<Box<dyn FnMut()>>,
     frame_wake_count: Rc<Cell<usize>>,
+    frame_time: Option<Instant>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
     feedback_frames: Option<PresentedFrames>,
@@ -130,19 +131,24 @@ impl TestWindow {
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
-        let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
+        let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
+            #[cfg(test)]
+            a11y_tree_updates: 0,
             bounds: params.bounds,
             display,
             platform,
             handle,
             sprite_atlas,
             renderer,
-            title: Default::default(),
+            title: params
+                .titlebar
+                .and_then(|bar| bar.title)
+                .map(|title| title.to_string()),
             edited: false,
             document_path: None,
             previewed_file: None,
@@ -151,6 +157,7 @@ impl TestWindow {
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
+            subpixel_rendering_supported: false,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
             hover_status_change_callback: None,
@@ -172,6 +179,7 @@ impl TestWindow {
             request_frame_callback: None,
             first_draw_needed_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
+            frame_time: None,
             frame_scheduled: false,
             frame_callback_pending: false,
             feedback_frames: None,
@@ -199,6 +207,12 @@ impl TestWindow {
             start_external_drag_result: false,
         })))
     }
+
+    /// Sets the target time the platform reports, until it is set again.
+    pub fn set_frame_time(&self, time: Option<Instant>) {
+        self.0.lock().frame_time = time;
+    }
+
     pub fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
@@ -391,6 +405,12 @@ impl TestWindow {
         self.simulate_resize(size);
     }
 
+    /// Simulates a display whose subpixel layout the window knows, so text may be drawn with
+    /// subpixel antialiasing. Windows start without one, which keeps text grayscale.
+    pub fn simulate_subpixel_rendering_support(&self, supported: bool) {
+        self.0.lock().subpixel_rendering_supported = supported;
+    }
+
     /// How many native views are attached to the window.
     pub fn attached_native_view_count(&self) -> usize {
         self.0.lock().attached_native_views.get()
@@ -535,11 +555,22 @@ impl TestWindow {
     pub fn set_external_drag_ready_handler(&self, handler: impl Fn() -> bool + 'static) {
         self.0.lock().external_drag_ready_handler = Some(Rc::new(handler));
     }
+
+    /// How many accessibility trees the window handed to the platform.
+    #[cfg(test)]
+    pub(crate) fn a11y_tree_updates(&self) -> usize {
+        self.0.lock().a11y_tree_updates
+    }
 }
 
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    #[cfg(test)]
+    fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {
+        self.0.lock().a11y_tree_updates += 1;
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
@@ -673,7 +704,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        self.0.lock().subpixel_rendering_supported
+    }
+
+    fn get_title(&self) -> String {
+        self.0.lock().title.clone().unwrap_or_default()
     }
 
     fn set_title(&mut self, title: &str) {
@@ -738,6 +773,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().is_fullscreen
     }
 
+    fn frame_time(&self) -> Option<Instant> {
+        self.0.lock().frame_time
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         // Tests can inspect wakes without delivering a frame synchronously.
         let frame_wake_count = self.0.lock().frame_wake_count.clone();
@@ -760,7 +799,7 @@ impl PlatformWindow for TestWindow {
             .is_some_and(|platform| platform.defers_first_draw.get())
         {
             // The atlas a window opened with is only a stand-in there.
-            state.sprite_atlas = Arc::new(HeadlessAtlas::default());
+            state.sprite_atlas = Rc::new(HeadlessAtlas::default());
         }
         match platform.and_then(|platform| platform.finish_opening_error.get()) {
             Some(message) => anyhow::bail!(message),
@@ -871,27 +910,44 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
-        let _ = self.draw_with_feedback(scene);
+    fn draw(&self, scene: &Scene) -> crate::DrawOutcome {
+        self.submit_frame(scene).outcome()
+    }
+
+    fn trim_memory(&self, level: TrimLevel) {
+        if let Some(renderer) = &mut self.0.lock().renderer {
+            renderer.trim_memory(level);
+        }
     }
 
     fn draw_with_feedback(&self, scene: &Scene) -> Option<u64> {
+        self.submit_frame(scene).receipt()
+    }
+
+    fn submit_frame(&self, scene: &Scene) -> crate::FrameSubmission {
         if std::mem::take(&mut self.0.lock().skip_next_present) {
-            return None;
+            return crate::FrameSubmission::Failed;
         }
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
-        if let Some(renderer) = &mut state.renderer {
-            renderer.render_scene(scene, device_size).warn_on_err()?;
+        if let Some(renderer) = &mut state.renderer
+            && renderer
+                .render_scene(scene, device_size)
+                .warn_on_err()
+                .is_none()
+        {
+            return crate::FrameSubmission::Failed;
         }
-        let frames = state.feedback_frames.as_mut()?;
+        let Some(frames) = state.feedback_frames.as_mut() else {
+            return crate::FrameSubmission::Presented(None);
+        };
         frames.committed += 1;
         let id = frames.committed;
         state.feedback_pending.push(id);
-        Some(id)
+        crate::FrameSubmission::Presented(Some(id))
     }
 
     fn frame_feedback_supported(&self) -> bool {
@@ -920,12 +976,11 @@ impl PlatformWindow for TestWindow {
         self.0.lock().frame_presented_callback = Some(callback);
     }
 
-    fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn crate::PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         let size = state.bounds.size;

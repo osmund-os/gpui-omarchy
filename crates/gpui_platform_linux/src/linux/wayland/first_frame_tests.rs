@@ -9,7 +9,8 @@ use wayland_client::{
     protocol::{wl_compositor, wl_registry, wl_shm},
 };
 use wayland_protocols::xdg::{
-    decoration::zv1::client::zxdg_decoration_manager_v1, shell::client::xdg_wm_base,
+    activation::v1::client::xdg_activation_v1, decoration::zv1::client::zxdg_decoration_manager_v1,
+    shell::client::xdg_wm_base,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
 
@@ -75,8 +76,7 @@ fn open(cx: &mut TestAppContext, params: WindowParams, decoration_protocol: bool
         data_device_manager: None,
         primary_selection_manager: None,
         wm_base: registry.bind::<xdg_wm_base::XdgWmBase, _, _>(2, 5, &qh, ()),
-        shm: wl_shm::WlShm::inert(backend.clone()),
-        seat: wl_seat::WlSeat::inert(backend),
+        shm: wl_shm::WlShm::inert(backend),
         viewporter: None,
         presentation: None,
         fractional_scale_manager: None,
@@ -147,24 +147,36 @@ fn wl_registry_for(connection: &Connection) -> wl_registry::WlRegistry {
 }
 
 impl Opened {
-    /// Reads what the window sent since the last call and returns every request made on its surface.
-    fn surface_requests(&mut self) -> &[u16] {
+    /// Reads what the window sent since the last call, as object ids, opcodes and arguments.
+    fn read_requests(&mut self) -> Vec<(u32, u16, Vec<u8>)> {
         self.connection.flush().unwrap();
         let mut bytes = Vec::new();
         match self.server.read_to_end(&mut bytes) {
             Ok(_) => panic!("Wayland connection closed"),
             Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
         }
-        let surface = self.window.0.surface().id().protocol_id();
         let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut requests = Vec::new();
         let mut at = 0;
         while at < bytes.len() {
             let (object, header) = (word(at), word(at + 4));
-            if object == surface {
-                self.surface_requests.push(header as u16);
-            }
-            at += (header >> 16) as usize;
+            let end = at + (header >> 16) as usize;
+            requests.push((object, header as u16, bytes[at + 8..end].to_vec()));
+            at = end;
         }
+        requests
+    }
+
+    /// Reads what the window sent since the last call and returns every request made on its surface.
+    fn surface_requests(&mut self) -> &[u16] {
+        let surface = self.window.0.surface().id().protocol_id();
+        let requests = self.read_requests();
+        self.surface_requests.extend(
+            requests
+                .into_iter()
+                .filter(|(object, ..)| *object == surface)
+                .map(|(_, opcode, _)| opcode),
+        );
         &self.surface_requests
     }
 
@@ -353,4 +365,105 @@ fn registering_window_callbacks_during_the_first_frame_does_not_panic(cx: &mut T
     assert!(callbacks.should_close.is_some());
     assert!(callbacks.frame_presented.is_some());
     assert!(callbacks.frame_terminal.is_some());
+}
+
+#[gpui::test]
+fn leaving_maximized_takes_the_size_the_compositor_gives(cx: &mut TestAppContext) {
+    let opened = open(
+        cx,
+        params(WindowKind::Normal, WindowDecorations::Client),
+        true,
+    );
+    opened.window.set_client_inset(px(10.0));
+    let bounds = || opened.window.0.state.borrow().bounds.size;
+    let maximized = [xdg_toplevel::State::Maximized];
+
+    opened.configure(3200, 1800, &maximized);
+    assert_eq!(bounds(), size(px(3200.0), px(1800.0)));
+    opened.configure(1000, 700, &[]);
+    assert_eq!(bounds(), size(px(1020.0), px(720.0)));
+
+    // With no size from the compositor, the window returns to the one it had.
+    opened.configure(3200, 1800, &maximized);
+    opened.configure(0, 0, &[]);
+    assert_eq!(bounds(), size(px(1020.0), px(720.0)));
+}
+
+const TOKEN_SET_APP_ID: u16 = 1;
+const TOKEN_SET_SURFACE: u16 = 2;
+const TOKEN_COMMIT: u16 = 3;
+
+/// The requests an inactive window makes on its activation token to ask for attention. An active
+/// window must make none.
+fn attention_requests(cx: &mut TestAppContext, app_id: Option<&str>) -> Vec<u16> {
+    const GET_ACTIVATION_TOKEN: u16 = 1;
+
+    let mut params = params(WindowKind::Normal, WindowDecorations::Server);
+    params.app_id = app_id.map(Into::into);
+    let mut opened = open(cx, params, true);
+    let registry = wl_registry_for(&opened.connection);
+    let activation = {
+        let mut state = opened.window.0.state.borrow_mut();
+        let activation =
+            registry.bind::<xdg_activation_v1::XdgActivationV1, _, _>(5, 1, &state.globals.qh, ());
+        state.globals.activation = Some(activation.clone());
+        activation.id().protocol_id()
+    };
+    opened.read_requests();
+
+    opened.window.0.state.borrow_mut().active = true;
+    opened.window.request_attention();
+    assert_eq!(opened.read_requests(), []);
+
+    opened.window.0.state.borrow_mut().active = false;
+    opened.window.request_attention();
+    let surface = opened.window.0.surface().id().protocol_id();
+    let requests = opened.read_requests();
+    let [(object, GET_ACTIVATION_TOKEN, token), on_token @ ..] = requests.as_slice() else {
+        panic!("no activation token in {requests:?}");
+    };
+    assert_eq!(*object, activation);
+    let token = u32::from_ne_bytes(token[..4].try_into().unwrap());
+    assert!(on_token.iter().all(|(object, ..)| *object == token));
+    let set_surface = on_token
+        .iter()
+        .find(|(_, opcode, _)| *opcode == TOKEN_SET_SURFACE)
+        .expect("the token names no surface");
+    assert_eq!(set_surface.2, surface.to_ne_bytes());
+    on_token.iter().map(|(_, opcode, _)| *opcode).collect()
+}
+
+#[gpui::test]
+fn an_inactive_window_asks_for_attention_without_a_serial(cx: &mut TestAppContext) {
+    assert_eq!(
+        attention_requests(cx, Some("first.frame")),
+        [TOKEN_SET_APP_ID, TOKEN_SET_SURFACE, TOKEN_COMMIT]
+    );
+}
+
+#[gpui::test]
+fn a_window_without_an_app_id_asks_for_attention_too(cx: &mut TestAppContext) {
+    assert_eq!(
+        attention_requests(cx, None),
+        [TOKEN_SET_SURFACE, TOKEN_COMMIT]
+    );
+}
+
+#[gpui::test]
+fn a_toplevel_reports_the_title_it_was_given(cx: &mut TestAppContext) {
+    use gpui::layer_shell::LayerShellOptions;
+
+    let server = WindowDecorations::Server;
+    let mut opened = open(cx, params(WindowKind::Normal, server), true);
+    assert_eq!(opened.window.get_title(), "first frame");
+    for title in ["caf\u{e9} \u{1f980}", ""] {
+        opened.window.set_title(title);
+        assert_eq!(opened.window.get_title(), title);
+    }
+
+    // A layer surface has no title to report.
+    let kind = WindowKind::LayerShell(LayerShellOptions::default());
+    let mut opened = open(cx, params(kind, server), true);
+    opened.window.set_title("ignored");
+    assert_eq!(opened.window.get_title(), "");
 }

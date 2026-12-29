@@ -21,6 +21,10 @@ use std::{
 
 mod actions;
 #[cfg(feature = "profiler")]
+mod frame_stages;
+#[cfg(feature = "profiler")]
+pub use frame_stages::FrameStageSample;
+#[cfg(feature = "profiler")]
 pub mod hang;
 #[cfg(feature = "profiler")]
 pub mod journal;
@@ -1160,6 +1164,22 @@ fn record_duration(histogram: &mut Histogram<u64>, duration: Duration) {
     }
 }
 
+/// Makes room for durations of up to `longest` and keeps what was recorded.
+#[cfg(all(
+    feature = "profiler",
+    any(test, feature = "test-support", feature = "devtools")
+))]
+fn reserve_duration(histogram: &mut Histogram<u64>, longest: Duration) -> anyhow::Result<()> {
+    let longest = u64::try_from(longest.as_nanos())?;
+    if histogram.high() < longest {
+        let mut wide = Histogram::new_with_max(longest, histogram.sigfig())?;
+        wide.auto(true);
+        wide.add(&*histogram)?;
+        *histogram = wide;
+    }
+    Ok(())
+}
+
 /// A point-in-time snapshot of the input-latency histograms for a window,
 /// suitable for external formatting.
 #[cfg(feature = "profiler")]
@@ -1207,6 +1227,8 @@ pub struct WindowProfiler {
     animating_at_last_present: bool,
     throttled_since_present: bool,
     pending_frame: Option<FrameTiming>,
+    draw_sample_pending: bool,
+    frame_stages: frame_stages::FrameStages,
     refresh_interval: Option<Duration>,
     frame_signal_at: Option<Instant>,
     by_refresh_interval: Vec<RefreshIntervalFrames>,
@@ -1249,6 +1271,8 @@ impl WindowProfiler {
             animating_at_last_present: false,
             throttled_since_present: false,
             pending_frame: None,
+            draw_sample_pending: false,
+            frame_stages: Default::default(),
             refresh_interval: None,
             frame_signal_at: None,
             by_refresh_interval: Vec::new(),
@@ -1447,13 +1471,73 @@ impl WindowProfiler {
         next_frame_scheduled: bool,
         scene_animating: bool,
     ) {
-        self.record_present_at(
-            present_start,
-            present_end,
+        self.record_submission(
+            present_start..present_end,
             window_active,
             next_frame_scheduled,
             scene_animating,
+            false,
+            true,
         );
+    }
+
+    pub(crate) fn record_submission(
+        &mut self,
+        present: std::ops::Range<Instant>,
+        window_active: bool,
+        next_frame_scheduled: bool,
+        scene_animating: bool,
+        high_rate_input: bool,
+        presented: bool,
+    ) {
+        let scene_dirty = self
+            .pending_frame
+            .is_some_and(|frame| frame.invalidations != 0);
+        let idle = !high_rate_input
+            && self.pending_input_count == 0
+            && self.first_input_at.is_none()
+            && !next_frame_scheduled
+            && !scene_animating
+            && !scene_dirty;
+        let draw = if std::mem::take(&mut self.draw_sample_pending) {
+            self.pending_frame.as_ref()
+        } else {
+            None
+        };
+        self.frame_stages.record(
+            self.window_id,
+            draw,
+            present.start,
+            present.end,
+            presented,
+            idle,
+        );
+        if presented {
+            self.record_present_at(
+                present.start,
+                present.end,
+                window_active,
+                next_frame_scheduled,
+                scene_animating,
+            );
+        } else {
+            journal::record_presentation_deferred(self.window_id, present.end);
+        }
+    }
+
+    /// The most recent frame-stage samples, from oldest to newest.
+    pub fn frame_stage_samples(&self) -> impl ExactSizeIterator<Item = &FrameStageSample> {
+        self.frame_stages.samples()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_wakeup_streak(&self) -> u32 {
+        self.frame_stages.idle_wakeup_streak()
+    }
+
+    /// Writes the retained frame stages in Chrome Trace Event format.
+    pub fn write_frame_trace(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
+        self.frame_stages.write_trace(writer)
     }
 
     /// Returns a snapshot of the current input-latency histograms.
@@ -1577,8 +1661,33 @@ impl WindowProfiler {
         frames.frames_drawn += 1;
         record_duration(&mut frames.draw_duration, timing.draw_duration());
         self.pending_frame = Some(timing);
+        self.draw_sample_pending = true;
         record_frame_event(FrameEvent::Draw(timing));
         journal::record_draw(timing);
+    }
+
+    /// Makes room for durations of up to an hour, because a histogram otherwise grows with the
+    /// first duration that is longer than those before.
+    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
+    pub(crate) fn reserve_durations(&mut self) {
+        let frames = self.by_refresh_interval.iter_mut().flat_map(|frames| {
+            [
+                &mut frames.draw_duration,
+                &mut frames.work,
+                &mut frames.input_work,
+            ]
+        });
+        for histogram in frames.chain([
+            &mut self.dirty_to_present_histogram,
+            &mut self.draw_duration_histogram,
+            &mut self.present_interval_histogram,
+            &mut self.input_latency_histogram,
+            &mut self.empty_histogram,
+        ]) {
+            if let Err(error) = reserve_duration(histogram, Duration::from_secs(60 * 60)) {
+                log::error!("failed to reserve room for frame durations: {error}");
+            }
+        }
     }
 
     fn record_draw_duration(&mut self, duration: Duration) {
@@ -2181,6 +2290,47 @@ mod tests {
         let snapshot = window_profiler.frame_duration_snapshot();
         assert_eq!(snapshot.draw_duration_histogram.len(), 2);
         assert!(snapshot.draw_duration_histogram.max() >= 39_000_000);
+    }
+
+    #[test]
+    fn reserved_histograms_keep_their_values_and_do_not_grow() {
+        fn histograms(profiler: &WindowProfiler) -> [&Histogram<u64>; 7] {
+            let frames = &profiler.by_refresh_interval[0];
+            [
+                &profiler.dirty_to_present_histogram,
+                &profiler.draw_duration_histogram,
+                &profiler.present_interval_histogram,
+                &profiler.input_latency_histogram,
+                &frames.draw_duration,
+                &frames.work,
+                &frames.input_work,
+            ]
+        }
+        let values = |profiler: &WindowProfiler| {
+            histograms(profiler).map(|histogram| {
+                histogram
+                    .iter_recorded()
+                    .map(|value| (value.value_iterated_to(), value.count_at_value()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let sizes =
+            |profiler: &WindowProfiler| histograms(profiler).map(Histogram::distinct_values);
+
+        let mut profiler = WindowProfiler::new(WindowId::from(1)).expect("valid histograms");
+        record_test_draw(&mut profiler, Instant::now());
+        profiler.record_draw_duration(Duration::from_millis(40));
+        let recorded = values(&profiler);
+        assert_eq!(recorded[1].len(), 2);
+        profiler.reserve_durations();
+        assert_eq!(values(&profiler), recorded);
+
+        let reserved = sizes(&profiler);
+        assert_eq!(reserved, [reserved[0]; 7]);
+        profiler.record_draw_duration(Duration::from_secs(59 * 60));
+        profiler.reserve_durations();
+        assert_eq!(sizes(&profiler), reserved);
+        assert_eq!(profiler.draw_duration_histogram.len(), 3);
     }
 
     #[test]

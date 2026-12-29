@@ -1,5 +1,6 @@
 use std::{
     ops::Range,
+    rc::Rc,
     slice,
     sync::{
         Arc,
@@ -8,6 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+#[cfg(feature = "test-support")]
+use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
@@ -74,7 +77,7 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     hwnd: HWND,
-    atlas: Arc<DirectXAtlas>,
+    atlas: Rc<DirectXAtlas>,
     devices: Option<DirectXRendererDevices>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
@@ -202,7 +205,7 @@ impl D3D11Renderer {
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
@@ -239,7 +242,7 @@ impl D3D11Renderer {
     }
 
     /// Returns the atlas used to store sprites for this renderer.
-    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.atlas.clone()
     }
 
@@ -487,8 +490,8 @@ impl D3D11Renderer {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
+                // Native views are only composited on macOS; D3D11 uses DWM backdrop blur.
+                PrimitiveBatch::NativeViews(_) | PrimitiveBatch::BackdropBlurs(_) => Ok(()),
             }
             .with_context(|| {
                 format!(
@@ -519,7 +522,7 @@ impl D3D11Renderer {
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-    ) -> Result<image::RgbaImage> {
+    ) -> Result<BgraImage> {
         // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
         // tile references from the previous device; drawing before the forced
         // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
@@ -579,12 +582,8 @@ impl D3D11Renderer {
             }
             context.Unmap(&staging, 0);
         }
-        // The render target is BGRA; image::RgbaImage expects RGBA.
-        for px in pixels.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-        image::RgbaImage::from_raw(width, height, pixels)
-            .context("Failed to build RgbaImage from staging readback")
+        BgraImage::from_bgra(width, height, pixels)
+            .context("Failed to build BgraImage from staging readback")
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {

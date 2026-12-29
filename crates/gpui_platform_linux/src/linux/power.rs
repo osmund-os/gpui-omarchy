@@ -35,15 +35,15 @@ pub(super) async fn monitor_power_mode(
     let mut changes = Vec::new();
     for (service, path) in POWER_PROFILES_SERVICES {
         let proxy = Builder::<Proxy<'_>>::new(connection)
-            .destination(service)?
-            .path(path)?
-            .interface(service)?
+            .destination(service)
+            .path(path)
+            .interface(service)
             .cache_properties(CacheProperties::No)
             .build()
             .await?;
         let properties = PropertiesProxy::builder(connection)
-            .destination(service)?
-            .path(path)?
+            .destination(service)
+            .path(path)
             .build()
             .await?;
         changes.push(
@@ -88,49 +88,12 @@ pub(super) async fn monitor_power_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context as _;
-    use futures::channel::mpsc;
-    use std::{
-        io::{BufRead as _, BufReader},
-        process::{Child, Stdio},
-        sync::Arc,
-        time::Duration,
+    use crate::linux::test_bus::TestBus;
+    use futures::{
+        channel::mpsc,
+        future::{self, Either},
     };
-
-    struct TestBus(Child);
-
-    impl TestBus {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "this integration test owns and reaps a real D-Bus daemon"
-        )]
-        fn start() -> anyhow::Result<(Self, String)> {
-            let child = gpui_util::new_std_command("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let mut bus = Self(child);
-            let stdout = bus
-                .0
-                .stdout
-                .take()
-                .context("missing D-Bus address output")?;
-            let mut address = String::new();
-            BufReader::new(stdout).read_line(&mut address)?;
-            Ok((bus, address.trim().to_owned()))
-        }
-    }
-
-    impl Drop for TestBus {
-        fn drop(&mut self) {
-            if let Err(error) = self.0.kill() {
-                log::warn!("failed to stop test D-Bus daemon: {error}");
-            }
-            if let Err(error) = self.0.wait() {
-                log::warn!("failed to reap test D-Bus daemon: {error}");
-            }
-        }
-    }
+    use std::{pin::pin, sync::Arc, time::Duration};
 
     macro_rules! mock_profiles {
         ($name:ident, $interface:literal) => {
@@ -163,15 +126,11 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
-    )]
     fn monitors_profiles_and_service_restarts() -> anyhow::Result<()> {
-        smol::block_on(futures::future::select(
+        ashpd::zbus::block_on(futures::future::select(
             Box::pin(check_service_lifecycle()),
             Box::pin(async {
-                smol::Timer::after(Duration::from_secs(15)).await;
+                async_io::Timer::after(Duration::from_secs(15)).await;
                 anyhow::bail!("timed out monitoring mock power profiles")
             }),
         ))
@@ -183,82 +142,84 @@ mod tests {
         let (_bus, address) = TestBus::start()?;
         let modern_profile = Arc::new(parking_lot::Mutex::new("balanced".to_owned()));
         let legacy_profile = Arc::new(parking_lot::Mutex::new("balanced".to_owned()));
-        let server = ashpd::zbus::connection::Builder::address(address.as_str())?
+        let server = ashpd::zbus::connection::Builder::address(address.as_str())
             .serve_at(
                 POWER_PROFILES_SERVICES[0].1,
                 ModernProfiles(modern_profile.clone()),
-            )?
+            )
             .serve_at(
                 POWER_PROFILES_SERVICES[1].1,
                 LegacyProfiles(legacy_profile.clone()),
-            )?
+            )
             .build()
             .await?;
-        let connection = ashpd::zbus::connection::Builder::address(address.as_str())?
+        let connection = ashpd::zbus::connection::Builder::address(address.as_str())
             .build()
             .await?;
         let (sender, mut receiver) = mpsc::unbounded();
-        let monitor = smol::spawn({
-            let connection = connection.clone();
-            async move {
-                monitor_power_mode(&connection, |mode| {
-                    sender.unbounded_send(mode)?;
-                    Ok(())
-                })
-                .await
-            }
-        });
-        assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
+        let monitor = pin!(monitor_power_mode(&connection, |mode| {
+            sender.unbounded_send(mode)?;
+            Ok(())
+        }));
+        let assertions = pin!(async {
+            assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
 
-        for ((service, path), active_profile) in POWER_PROFILES_SERVICES
-            .into_iter()
-            .zip([&modern_profile, &legacy_profile])
-        {
-            server.request_name(service).await?;
-            assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
-            for (profile, expected) in [
-                ("power-saver", PowerMode::LowPower),
-                ("performance", PowerMode::HighPower),
-                ("custom", PowerMode::Unknown),
-                ("balanced", PowerMode::Balanced),
-            ] {
-                *active_profile.lock() = profile.to_owned();
-                server
-                    .emit_signal(
-                        None::<&str>,
-                        path,
-                        "org.freedesktop.DBus.Properties",
-                        "PropertiesChanged",
-                        &(
-                            service,
-                            gpui_util::collections::FxHashMap::from_iter([(
-                                "ActiveProfile",
-                                ashpd::zbus::zvariant::Value::from(profile),
-                            )]),
-                            Vec::<&str>::new(),
-                        ),
-                    )
-                    .await?;
-                assert_eq!(receiver.next().await, Some(expected));
+            for ((service, path), active_profile) in POWER_PROFILES_SERVICES
+                .into_iter()
+                .zip([&modern_profile, &legacy_profile])
+            {
+                server.request_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
+                for (profile, expected) in [
+                    ("power-saver", PowerMode::LowPower),
+                    ("performance", PowerMode::HighPower),
+                    ("custom", PowerMode::Unknown),
+                    ("balanced", PowerMode::Balanced),
+                ] {
+                    *active_profile.lock() = profile.to_owned();
+                    server
+                        .emit_signal(
+                            None::<&str>,
+                            path,
+                            "org.freedesktop.DBus.Properties",
+                            "PropertiesChanged",
+                            &(
+                                service,
+                                gpui_util::collections::FxHashMap::from_iter([(
+                                    "ActiveProfile",
+                                    ashpd::zbus::Variant::from(profile),
+                                )]),
+                                Vec::<&str>::new(),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(receiver.next().await, Some(expected));
+                }
+                server.release_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
+                server.request_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
+                server.release_name(service).await?;
+                assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
             }
-            server.release_name(service).await?;
+            *legacy_profile.lock() = "power-saver".to_owned();
+            *modern_profile.lock() = "performance".to_owned();
+            server.request_name(POWER_PROFILES_SERVICES[1].0).await?;
+            assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
+            server.request_name(POWER_PROFILES_SERVICES[0].0).await?;
+            assert_eq!(receiver.next().await, Some(PowerMode::HighPower));
+            server.release_name(POWER_PROFILES_SERVICES[0].0).await?;
+            assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
+            server.release_name(POWER_PROFILES_SERVICES[1].0).await?;
             assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
-            server.request_name(service).await?;
-            assert_eq!(receiver.next().await, Some(PowerMode::Balanced));
-            server.release_name(service).await?;
-            assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
+            anyhow::Ok(())
+        });
+        match future::select(monitor, assertions).await {
+            Either::Left((result, _)) => {
+                result?;
+                anyhow::bail!("power mode monitor stopped early")
+            }
+            Either::Right((result, _)) => result,
         }
-        *legacy_profile.lock() = "power-saver".to_owned();
-        *modern_profile.lock() = "performance".to_owned();
-        server.request_name(POWER_PROFILES_SERVICES[1].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
-        server.request_name(POWER_PROFILES_SERVICES[0].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::HighPower));
-        server.release_name(POWER_PROFILES_SERVICES[0].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::LowPower));
-        server.release_name(POWER_PROFILES_SERVICES[1].0).await?;
-        assert_eq!(receiver.next().await, Some(PowerMode::Unknown));
-        drop(monitor);
-        Ok(())
     }
 }

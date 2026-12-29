@@ -28,6 +28,7 @@ struct Painted {
     underlines: Vec<crate::Underline>,
     monochrome_sprites: Vec<crate::MonochromeSprite>,
     subpixel_sprites: Vec<crate::SubpixelSprite>,
+    backdrop_blurs: Vec<crate::BackdropBlur>,
 }
 
 /// Draws `paint` plain and mirrored at `scale`: what each frame painted and the device viewport width.
@@ -43,7 +44,7 @@ fn frames(
     for mirrored in [false, true] {
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_layout_mirrored(mirrored);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             width = (window.viewport_size().width.0 * scale).round();
             let scene = &window.rendered_frame.scene;
             scenes.push(Painted {
@@ -51,6 +52,7 @@ fn frames(
                 underlines: scene.underlines.clone(),
                 monochrome_sprites: scene.monochrome_sprites.clone(),
                 subpixel_sprites: scene.subpixel_sprites.clone(),
+                backdrop_blurs: scene.backdrop_blurs.clone(),
             });
         })
         .unwrap();
@@ -88,6 +90,30 @@ fn a_mirrored_quad_reflects_its_box_and_swaps_its_sides(cx: &mut TestAppContext)
         assert_eq!(mirrored.border_widths.right, plain.border_widths.left);
         assert_eq!(mirrored.border_widths.left.0, 0.);
     }
+}
+
+#[gpui::test]
+fn a_mirrored_backdrop_blur_reflects_its_box_and_mask(cx: &mut TestAppContext) {
+    let (plain, mirrored, width) = frames(cx, 1.5, |window, _| {
+        let mask = ContentMask {
+            bounds: bounds(0., 0., 40., 300.),
+        };
+        window.with_content_mask(Some(mask), |window| {
+            let corner_radii = Corners {
+                top_left: px(4.),
+                ..Corners::default()
+            };
+            window.paint_backdrop_blur(bounds(10., 20., 50., 30.), corner_radii, px(6.));
+        });
+    });
+    let (plain, mirrored) = (&plain.backdrop_blurs[0], &mirrored.backdrop_blurs[0]);
+    assert_eq!((plain.radius.0, mirrored.radius.0), (9., 9.));
+    assert_eq!(mirrored.bounds.size, plain.bounds.size);
+    assert_eq!(mirrored.bounds.origin.x.0, width - plain.bounds.right().0);
+    assert_eq!(mirrored.corner_radii.top_right, plain.corner_radii.top_left);
+    assert_eq!(mirrored.corner_radii.top_left.0, 0.);
+    let mask = mirrored.content_mask.bounds;
+    assert_eq!((mask.origin.x.0, mask.size.width.0), (width - 60., 60.));
 }
 
 #[gpui::test]
@@ -346,7 +372,7 @@ fn a_mouse_exit_reports_the_logical_position(cx: &mut TestAppContext) {
     let width = cx
         .update_window(handle.into(), |_, window, cx| {
             window.set_layout_mirrored(true);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.viewport_size().width
         })
         .unwrap();
@@ -370,7 +396,7 @@ fn a_window_that_stops_mirroring_paints_as_before(cx: &mut TestAppContext) {
     for mirrored in [false, true, false] {
         cx.update_window(handle.into(), |_, window, cx| {
             window.set_layout_mirrored(mirrored);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             origins.push(window.rendered_frame.scene.quads[0].bounds.origin.x.0);
         })
         .unwrap();
@@ -414,11 +440,11 @@ fn a_cleared_frame_keeps_its_mirror_tables(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.set_layout_mirrored(true);
         for _ in 0..2 {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         }
         // This scene leaves hits and the deferred tables empty, so they are filled by hand.
         let node = window.rendered_frame.dispatch_tree.root_node_id();
-        let input = &mut window.rendered_frame.mirror_input;
+        let input = &mut window.rendered_frame.pointer.mirror_input;
         input.stamp(0, 0, bounds(10., 0., 20., 20.));
         input.deferred_parents.push((node, 0));
         input.pending_parents.insert(node, 0);
@@ -427,7 +453,7 @@ fn a_cleared_frame_keeps_its_mirror_tables(cx: &mut TestAppContext) {
         assert!(before.iter().all(|&(len, _)| len > 0), "{before:?}");
         // Every draw clears the frame it just swapped out, as here.
         window.rendered_frame.clear();
-        let input = &window.rendered_frame.mirror_input;
+        let input = &window.rendered_frame.pointer.mirror_input;
         assert!(!input.enabled && input.width == px(0.));
         let after = mirror_tables(input);
         assert_eq!(

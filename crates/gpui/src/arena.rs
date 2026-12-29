@@ -7,6 +7,8 @@ use std::{
     rc::Rc,
 };
 
+use crate::rest::{HighWater, TrimLevel, trim_buffer};
+
 struct ArenaElement {
     value: *mut u8,
     drop: unsafe fn(*mut u8),
@@ -85,6 +87,8 @@ pub struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    used_chunks: HighWater,
+    used_elements: HighWater,
 }
 
 impl Drop for Arena {
@@ -103,11 +107,18 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            used_chunks: HighWater::default(),
+            used_elements: HighWater::default(),
         }
     }
 
     pub fn capacity(&self) -> usize {
         self.chunks.len() * self.chunk_size.get()
+    }
+
+    /// Include worst-case padding because chunks are allocated with byte alignment.
+    pub(crate) fn fits_in_chunk<T>(&self) -> bool {
+        size_of::<T>() + align_of::<T>() - 1 <= self.chunk_size.get()
     }
 
     /// Marks the start of a scope (e.g. a window draw) whose allocations must stay
@@ -148,13 +159,33 @@ impl Arena {
     }
 
     fn force_clear(&mut self) {
+        self.used_chunks.record(self.current_chunk_index + 1);
+        self.used_elements.record(self.elements.len());
         self.valid.set(false);
-        self.valid = Rc::new(Cell::new(true));
-        self.elements.clear();
+        // Runs last, even if a value panics while it drops, so that nothing dropped here can read
+        // the arena. A box that outlives the clear keeps the old flag, and so stays invalid.
+        let valid = &mut self.valid;
+        let _renew = gpui_util::defer(move || {
+            if Rc::strong_count(valid) == 1 {
+                valid.set(true);
+            } else {
+                *valid = Rc::new(Cell::new(true));
+            }
+        });
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        self.elements.clear();
+    }
+
+    /// Frees the chunks and the bookkeeping that recent clears didn't need. Values that are still
+    /// allocated stay where they are, so this is safe at any time.
+    pub(crate) fn trim(&mut self, level: TrimLevel) {
+        let chunks = self.used_chunks.target(level);
+        self.chunks
+            .truncate(chunks.max(self.current_chunk_index + 1));
+        trim_buffer(&mut self.elements, self.used_elements.target(level));
     }
 
     #[inline(always)]
@@ -229,6 +260,11 @@ impl<T: ?Sized> ArenaBox<T> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid.get()
+    }
+
     #[track_caller]
     fn validate(&self) {
         assert!(
@@ -300,13 +336,13 @@ mod tests {
     #[test]
     fn test_arena_grow() {
         let mut arena = Arena::new(8);
-        arena.alloc(|| 1u64);
-        arena.alloc(|| 2u64);
+        arena.alloc(|| [1u8; 8]);
+        arena.alloc(|| [2u8; 8]);
 
         assert_eq!(arena.capacity(), 16);
 
-        arena.alloc(|| 3u32);
-        arena.alloc(|| 4u32);
+        arena.alloc(|| [3u8; 4]);
+        arena.alloc(|| [4u8; 4]);
 
         assert_eq!(arena.capacity(), 24);
     }
@@ -388,6 +424,81 @@ mod tests {
         assert_eq!(*value, 1);
         arena.clear();
         assert!(!value.valid.get());
+    }
+
+    #[test]
+    fn a_clear_renews_the_flag_only_while_a_box_still_holds_it() {
+        let mut arena = Arena::new(1024);
+        drop(arena.alloc(|| 1u64));
+        let flag = Rc::as_ptr(&arena.valid);
+        arena.clear();
+        assert_eq!(Rc::as_ptr(&arena.valid), flag);
+
+        let stale = arena.alloc(|| 2u64);
+        arena.clear();
+        assert_ne!(Rc::as_ptr(&arena.valid), flag);
+        let fresh = arena.alloc(|| 3u64);
+        assert!(!stale.valid.get());
+        assert_eq!(*fresh, 3);
+    }
+
+    #[test]
+    fn a_panic_during_a_clear_leaves_the_arena_usable() {
+        struct Panics;
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                panic!("dropped");
+            }
+        }
+
+        let mut arena = Arena::new(16);
+        arena.alloc(|| [0u8; 16]);
+        let stale = arena.alloc(|| Panics);
+        let clear = std::panic::AssertUnwindSafe(|| arena.clear());
+        assert!(std::panic::catch_unwind(clear).is_err());
+        assert!(!stale.valid.get());
+        assert_eq!(*arena.alloc(|| [1u8; 16]), [1; 16]);
+        assert_eq!(arena.capacity(), 16);
+    }
+
+    #[test]
+    fn trim_releases_spilled_chunks_and_keeps_live_values() {
+        let mut arena = Arena::new(8);
+        let fill = |arena: &mut Arena, values: u64| {
+            for value in 0..values {
+                arena.alloc(|| value);
+            }
+        };
+        fill(&mut arena, 100);
+        arena.clear();
+        assert_eq!(arena.capacity(), 800);
+
+        // The spike is recent, so an idle trim keeps room for another one.
+        arena.trim(TrimLevel::Idle);
+        assert_eq!(arena.capacity(), 800);
+
+        let live = arena.alloc(|| 7u64);
+        fill(&mut arena, 2);
+        arena.trim(TrimLevel::Full);
+        assert_eq!(arena.capacity(), 800, "the last clear still needed them");
+        drop(live);
+        arena.clear();
+
+        let live = arena.alloc(|| 7u64);
+        fill(&mut arena, 4);
+        arena.trim(TrimLevel::Full);
+        assert_eq!(arena.capacity(), 40, "chunks in use are kept");
+        assert_eq!(*live, 7);
+        drop(live);
+        arena.clear();
+
+        // Small clears let the spike fade, and then an idle trim releases it too.
+        fill(&mut arena, 100);
+        for _ in 0..200 {
+            arena.clear();
+        }
+        arena.trim(TrimLevel::Idle);
+        assert_eq!(arena.capacity(), 8);
     }
 
     #[test]

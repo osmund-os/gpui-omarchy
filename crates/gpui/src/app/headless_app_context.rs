@@ -10,13 +10,12 @@
 
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    Context, Entity, EntityId, ForegroundExecutor, Global, HeadlessRendererFactory, Pixels,
+    PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher,
+    TestPlatform, TextSystem, Window, WindowBounds, WindowHandle, WindowOptions,
     app::{GpuiBorrow, GpuiMode, test_context::test_window},
 };
 use anyhow::Result;
-use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A cross-platform headless app context for tests that need real text shaping.
@@ -77,8 +76,7 @@ impl HeadlessAppContext {
         let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
 
-        let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
-            Box::new(renderer_factory);
+        let renderer_factory: HeadlessRendererFactory = Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
             background_executor.clone(),
             foreground_executor.clone(),
@@ -130,6 +128,16 @@ impl HeadlessAppContext {
         self.dispatcher.run_until_parked();
     }
 
+    /// Returns the [`TestWindow`](crate::TestWindow) behind `window`, to resize it or change its
+    /// appearance as a user would.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the window is closed or being updated.
+    pub fn test_window(&self, window: AnyWindowHandle) -> crate::TestWindow {
+        test_window(&self.app, window)
+    }
+
     /// Simulates the window moving to a display with a different scale factor.
     pub fn simulate_window_scale_factor_change(
         &mut self,
@@ -137,6 +145,17 @@ impl HeadlessAppContext {
         scale_factor: f32,
     ) {
         test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+    }
+
+    /// Simulates whether the window's display has a known subpixel layout, see
+    /// [`TestWindow::simulate_subpixel_rendering_support`](crate::TestWindow::simulate_subpixel_rendering_support).
+    /// Text already painted changes when the window is next refreshed.
+    pub fn simulate_window_subpixel_rendering_support(
+        &mut self,
+        window: AnyWindowHandle,
+        supported: bool,
+    ) {
+        test_window(&self.app, window).simulate_subpixel_rendering_support(supported);
     }
 
     /// Advances the simulated clock.
@@ -174,7 +193,7 @@ impl HeadlessAppContext {
     ///
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
         let mut app = self.app.borrow_mut();
         app.update_window(window, |_, window, _| window.render_to_image())?
     }

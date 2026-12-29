@@ -1,9 +1,9 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, TextTrim, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -110,6 +110,17 @@ pub trait Styled: Sized {
     /// Sets the text overflow behavior of the element.
     fn text_overflow(mut self, overflow: TextOverflow) -> Self {
         self.text_style().text_overflow = Some(overflow);
+        self
+    }
+
+    /// Clip overflowing text and fade the overflowing edges over this width.
+    fn text_overflow_fade(self, width: impl Into<Pixels>) -> Self {
+        self.text_overflow(TextOverflow::Fade(width.into()))
+    }
+
+    /// Center capital letters vertically within each text line.
+    fn text_trim_cap(mut self) -> Self {
+        self.text_style().text_trim = Some(TextTrim::Cap);
         self
     }
 
@@ -739,6 +750,16 @@ pub trait Styled: Sized {
     /// Sets the line height of this element and its children.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
         self.text_style().line_height = Some(line_height.into());
+        self
+    }
+
+    /// Blurs what was drawn behind this element, like CSS `backdrop-filter: blur(radius)`.
+    ///
+    /// The blur shows through a background that isn't opaque. This blurs content of the same
+    /// window. See [`WindowBackgroundAppearance::Blurred`](crate::WindowBackgroundAppearance) for
+    /// what is behind the window.
+    fn backdrop_blur(mut self, radius: impl Into<Pixels>) -> Self {
+        self.style().backdrop_blur = Some(radius.into());
         self
     }
 

@@ -2,7 +2,7 @@ use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, LayoutLine, ShapeBuffer, ShapeLine, Stretch,
-    Style, Weight,
+    Style, Weight, fallback::FontFallbackIter,
 };
 use gpui::{
     Bounds, DevicePixels, FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId,
@@ -17,17 +17,37 @@ use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 // Subtracting glyph advances in cosmic-text RTL layout can leave a residual of about 1e-5 px.
 const RTL_ORIGIN_SNAP_EPSILON: f32 = 1e-4;
 
-pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
+/// The second field is whether the desktop prefers grayscale antialiasing. Text epochs made from
+/// this system share it, since the desktop's choice reaches the platform's text system, not theirs.
+pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Arc<AtomicBool>);
+
+/// The desktop's preferred antialiasing, which [`TextRenderingMode::PlatformDefault`] resolves to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SystemTextRenderingMode {
+    /// Subpixel antialiasing for a horizontal RGB panel.
+    #[default]
+    Subpixel,
+    /// Grayscale antialiasing.
+    Grayscale,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FontKey {
@@ -175,7 +195,7 @@ impl CosmicTextSystem {
     }
 
     fn from_font_system(font_system: FontSystem, system_font_fallback: &str) -> Self {
-        Self(RwLock::new(CosmicTextSystemState {
+        let state = RwLock::new(CosmicTextSystemState {
             generation: 0,
             custom_fonts: Vec::new(),
             preferred_fallbacks: FxHashMap::default(),
@@ -192,7 +212,18 @@ impl CosmicTextSystem {
             missing_glyph_sink: None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             on_demand: None,
-        }))
+        });
+        Self(state, Arc::default())
+    }
+
+    /// Sets the desktop's preferred antialiasing, which text with
+    /// [`TextRenderingMode::PlatformDefault`] uses, here and in the text epochs made from this
+    /// system.
+    ///
+    /// Returns whether the preference changed, in which case windows must repaint their text.
+    pub fn set_system_rendering_mode(&self, mode: SystemTextRenderingMode) -> bool {
+        let grayscale = mode == SystemTextRenderingMode::Grayscale;
+        self.1.swap(grayscale, Ordering::Relaxed) != grayscale
     }
 }
 
@@ -265,10 +296,11 @@ impl PlatformTextSystem for CosmicTextSystem {
         }
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         db.load_system_fonts();
-        let system = Self::from_font_system(
+        let mut system = Self::from_font_system(
             FontSystem::new_with_locale_and_db(locale, db),
             &system_fallback,
         );
+        system.1 = self.1.clone();
         {
             let mut state = system.0.write();
             state.generation = token.generation();
@@ -368,6 +400,54 @@ impl PlatformTextSystem for CosmicTextSystem {
         Some(Arc::new(LoadedFontData(loaded.font.clone())))
     }
 
+    fn generic_svg_font_family(&self, family: gpui::SvgFontFamily) -> Option<SharedString> {
+        let mut state = self.0.write();
+        let generic = match family {
+            gpui::SvgFontFamily::Serif => Family::Serif,
+            gpui::SvgFontFamily::SansSerif => Family::SansSerif,
+            gpui::SvgFontFamily::Monospace => Family::Monospace,
+            gpui::SvgFontFamily::Cursive => Family::Cursive,
+            gpui::SvgFontFamily::Fantasy => Family::Fantasy,
+        };
+        let mapped = state.font_system.db().family_name(&generic).to_owned();
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        state.load_on_demand_family(&mapped);
+        let db = state.font_system.db();
+        let available = db.faces().any(|face| {
+            (generic != Family::Monospace || face.monospaced)
+                && face.families.iter().any(|(name, _)| *name == mapped)
+        });
+        if available {
+            Some(mapped.into())
+        } else if generic == Family::Monospace {
+            db.faces()
+                .filter(|face| face.monospaced)
+                .find_map(|face| face.families.first())
+                .map(|(name, _)| name.clone().into())
+        } else if generic == Family::SansSerif {
+            Some(state.system_font_fallback.clone().into())
+        } else {
+            None
+        }
+    }
+
+    fn svg_font_index(&self, id: FontId) -> u32 {
+        let state = self.0.read();
+        state
+            .current_font(id)
+            .and_then(|loaded| state.font_system.db().face(loaded.font.id()))
+            .map_or(0, |face| face.index)
+    }
+
+    fn svg_fallback_font(
+        &self,
+        id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        self.0.write().svg_fallback_font(id, character, excluded)
+    }
+
     fn prewarm_fonts(&self, font_ids: &[FontId]) {
         self.0.write().prewarm_fonts(font_ids);
     }
@@ -453,7 +533,11 @@ impl PlatformTextSystem for CosmicTextSystem {
         _font_id: FontId,
         _font_size: Pixels,
     ) -> TextRenderingMode {
-        TextRenderingMode::Subpixel
+        if self.1.load(Ordering::Relaxed) {
+            TextRenderingMode::Grayscale
+        } else {
+            TextRenderingMode::Subpixel
+        }
     }
 }
 
@@ -493,6 +577,68 @@ impl CosmicTextSystemState {
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
+    }
+
+    fn svg_fallback_font(
+        &mut self,
+        id: FontId,
+        character: char,
+        excluded: &[FontId],
+    ) -> Option<FontId> {
+        let properties = self.font_match_properties(id)?;
+        let excluded_faces: SmallVec<[_; 4]> = std::iter::once(id)
+            .chain(excluded.iter().copied())
+            .filter_map(|id| self.current_font(id))
+            .map(|font| font.font.id())
+            .collect();
+
+        for &(fallback, _) in &*properties.fallback_chain {
+            let loaded = self.current_font(fallback)?;
+            if !excluded_faces.contains(&loaded.font.id())
+                && self
+                    .font_system
+                    .db()
+                    .face(loaded.font.id())
+                    .is_some_and(|face| svg_font_covers(&loaded.font, face.index, character))
+            {
+                return Some(fallback);
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        self.load_on_demand_fallbacks([character]);
+        let attrs = properties.attributes(id, &properties.primary_family_name);
+        let matches = self.font_system.get_font_matches(&attrs);
+        let families = [&attrs.family];
+        let script = match character.script() {
+            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => None,
+            script => Some(script),
+        };
+        let mut utf8 = [0; 4];
+        let collection_indices: FxHashMap<_, _> = self
+            .font_system
+            .db()
+            .faces()
+            .filter(|face| face.index != 0)
+            .map(|face| (face.id, face.index))
+            .collect();
+        let candidate = FontFallbackIter::new(
+            &mut self.font_system,
+            &matches,
+            &families,
+            script.as_slice(),
+            character.encode_utf8(&mut utf8),
+            attrs.weight,
+        )
+        .find(|font| {
+            !excluded_faces.contains(&font.id())
+                && svg_font_covers(
+                    font,
+                    collection_indices.get(&font.id()).copied().unwrap_or(0),
+                    character,
+                )
+        })?;
+        self.font_id_for_cosmic_id(candidate.id()).ok()
     }
 
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
@@ -1120,11 +1266,23 @@ impl CosmicTextSystemState {
         };
         let mut layout_lines = std::mem::take(&mut self.layout_lines);
         layout_lines.clear();
+        // Cosmic-text 0.19's no-wrap path skips an initial span whose bidi level
+        // opposes the paragraph direction. Word wrapping without a width limit
+        // keeps the span on the same line with its original glyph indices.
+        let wrap = if line
+            .spans
+            .first()
+            .is_some_and(|span| span.level.is_rtl() != line.rtl)
+        {
+            cosmic_text::Wrap::Word
+        } else {
+            cosmic_text::Wrap::None
+        };
         line.layout_to_buffer(
             &mut self.scratch,
             f32::from(font_size),
             None, // We do our own wrapping
-            cosmic_text::Wrap::None,
+            wrap,
             Ellipsize::None,
             None,
             &mut layout_lines,
@@ -1134,7 +1292,7 @@ impl CosmicTextSystemState {
         let line_rtl = line.rtl;
         self.shape_line = shape_line;
 
-        let Some(layout) = layout_lines.first() else {
+        let Some(layout) = layout_lines.first_mut() else {
             self.layout_lines = layout_lines;
             return LineLayout {
                 font_size,
@@ -1146,6 +1304,10 @@ impl CosmicTextSystemState {
             };
         };
 
+        // GPUI hit-tests from the right of a line's glyphs in visual order.
+        if line_rtl {
+            layout.glyphs.reverse();
+        }
         let has_missing_glyph = layout.glyphs.iter().any(|glyph| glyph.glyph_id == 0);
         // Each character is looked up once, so this re-layout happens at most once per new script.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1605,14 +1767,17 @@ fn face_info_into_properties(
     }
 }
 
+fn svg_font_covers(font: &CosmicTextFont, index: u32, character: char) -> bool {
+    use skrifa::MetadataProvider as _;
+    skrifa::FontRef::from_index(font.data(), index)
+        .is_ok_and(|font| font.charmap().map(character).is_some())
+}
+
 fn has_color_glyphs(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> bool {
     db.with_face_data(id, |data, face_index| {
-        ttf_parser::Face::parse(data, face_index)
-            .map(|face| {
-                let tables = face.tables();
-                tables.colr.is_some() || tables.cbdt.is_some() || tables.sbix.is_some()
-            })
-            .unwrap_or(false)
+        use skrifa::raw::TableProvider as _;
+        skrifa::FontRef::from_index(data, face_index)
+            .is_ok_and(|font| font.colr().is_ok() || font.cbdt().is_ok() || font.sbix().is_ok())
     })
     .unwrap_or(false)
 }
@@ -1933,6 +2098,22 @@ mod tests {
             config.text.push("\u{10ffff}".into());
             let prepared = wait(source().prepare_text_epoch(config)?.prepared())?;
             assert_face(&prepared, "JP", 1000.)?;
+            Ok(())
+        }
+
+        #[test]
+        fn i50_locale_epochs_follow_the_system_rendering_mode() -> Result<()> {
+            let fixture = Fixture::new()?;
+            let platform = CosmicTextSystem::new_without_system_fonts("Epoch Latin");
+            let token = fixture.prepare(&source(), "ja_JP.UTF-8")?.token();
+            let epoch = platform.prepare_text_epoch(&fixture.config("ja_JP.UTF-8"), &token)?;
+            let font_id = epoch.font_id(&gpui::font("Epoch Latin"))?;
+            let recommended = || epoch.recommended_rendering_mode(font_id, gpui::px(14.));
+
+            assert_eq!(recommended(), TextRenderingMode::Subpixel);
+            // The desktop's setting arrives at the platform's text system.
+            assert!(platform.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+            assert_eq!(recommended(), TextRenderingMode::Grayscale);
             Ok(())
         }
 
@@ -2527,6 +2708,22 @@ mod tests {
     }
 
     #[test]
+    fn system_rendering_mode_reports_changes() -> Result<()> {
+        let text_system = text_system()?;
+        let font_id = text_system.font_id(&gpui::font(".ZedSans"))?;
+        let recommended = || text_system.recommended_rendering_mode(font_id, gpui::px(14.));
+
+        assert_eq!(recommended(), TextRenderingMode::Subpixel);
+        assert!(!text_system.set_system_rendering_mode(SystemTextRenderingMode::Subpixel));
+        assert!(text_system.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+        assert_eq!(recommended(), TextRenderingMode::Grayscale);
+        assert!(!text_system.set_system_rendering_mode(SystemTextRenderingMode::Grayscale));
+        assert!(text_system.set_system_rendering_mode(SystemTextRenderingMode::Subpixel));
+        assert_eq!(recommended(), TextRenderingMode::Subpixel);
+        Ok(())
+    }
+
+    #[test]
     fn cached_font_resolution_does_not_wait_for_cold_lookups() -> Result<()> {
         for family in [".ZedSans", "Missing Font"] {
             let platform_text_system = Arc::new(text_system()?);
@@ -2540,10 +2737,11 @@ mod tests {
                 let backend = platform_text_system.0.read();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let cold = scope.spawn(|| text_system.resolve_font(&cached.clone().bold()));
-                while !platform_text_system.0.is_locked_exclusive() && Instant::now() < deadline {
+                // A pending writer prevents new readers while the first guard is held.
+                while platform_text_system.0.try_read().is_some() && Instant::now() < deadline {
                     thread::yield_now();
                 }
-                let cold_waiting = platform_text_system.0.is_locked_exclusive();
+                let cold_waiting = platform_text_system.0.try_read().is_none();
                 let warm = scope.spawn(|| sender.send(text_system.resolve_font(&cached)));
                 let result =
                     receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -2967,6 +3165,313 @@ mod tests {
             assert!(layout.width > Pixels::ZERO, "{text:?}");
         }
 
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn rtl_leading_digits_keep_visual_positions_and_byte_indices() -> Result<()> {
+        let platform = CosmicTextSystem::new("DejaVu Sans");
+        let font_id = platform
+            .font_id(&gpui::font("DejaVu Sans"))
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+
+        for word in [
+            "\u{05e9}\u{05dc}\u{05d5}\u{05dd}",
+            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}",
+        ] {
+            for text in [format!("2024 {word}"), format!("2024 {word} 1987")] {
+                let layout = platform.layout_line(
+                    &text,
+                    gpui::px(20.),
+                    &[FontRun {
+                        len: text.len(),
+                        font_id,
+                    }],
+                );
+                let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
+                assert_eq!(layout.len, text.len(), "{text}");
+                assert!(
+                    glyphs.iter().all(|glyph| {
+                        glyph.id.0 != 0
+                            && glyph.index < text.len()
+                            && text.is_char_boundary(glyph.index)
+                    }),
+                    "{text}"
+                );
+
+                for (index, _) in text.char_indices().filter(|(_, ch)| ch.is_ascii_digit()) {
+                    let glyph = glyphs
+                        .iter()
+                        .find(|glyph| glyph.index == index)
+                        .unwrap_or_else(|| panic!("missing digit at {index} in {text}"));
+                    assert_eq!(layout.x_for_index(index), glyph.position.x, "{text}");
+                    let x = glyph.position.x + gpui::px(0.1);
+                    assert_eq!(layout.index_for_x(x), Some(index), "{text}");
+                }
+                assert!(layout.x_for_index(0) < layout.x_for_index(3), "{text}");
+                assert!(layout.x_for_index(5) < layout.x_for_index(0), "{text}");
+                if let Some(trailing) = text.find("1987") {
+                    assert!(
+                        layout.x_for_index(trailing) < layout.x_for_index(trailing + 3),
+                        "{text}"
+                    );
+                    assert!(
+                        layout.x_for_index(trailing + 3) < layout.x_for_index(5),
+                        "{text}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn rtl_shape_text_digit_carets_use_the_row_origin() -> Result<()> {
+        use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
+
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let font_size = px(20.);
+        let line_height = px(24.);
+        let mut edge_misses = Vec::new();
+        for (script, word) in [
+            ("Hebrew", "\u{05e9}\u{05dc}\u{05d5}\u{05dd}"),
+            ("Arabic", "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627}"),
+        ] {
+            let text = format!("2024 {word} 1987");
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let runs = std::slice::from_ref(&run);
+            let layout = text_system.layout_line(text.as_str(), font_size, runs, None);
+            let width = layout.width;
+            let trailing = text.find("1987").unwrap();
+            for wrap_width in [None, Some(width + px(1.)), Some(width - px(1.))] {
+                let lines = text_system.shape_text(
+                    text.clone().into(),
+                    font_size,
+                    runs,
+                    wrap_width,
+                    None,
+                )?;
+                let line = &lines[0];
+                let wrapped = wrap_width.is_some_and(|wrap_width| wrap_width < width);
+                assert_eq!(line.wrap_boundaries().len(), usize::from(wrapped));
+                if let [boundary] = line.wrap_boundaries() {
+                    assert_eq!(
+                        line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index,
+                        trailing
+                    );
+                }
+                let leading = line.position_for_index(0, line_height).unwrap();
+                let word_start = line.position_for_index(5, line_height).unwrap();
+                assert!(
+                    leading.x > word_start.x && leading.x > Pixels::ZERO,
+                    "{text}"
+                );
+
+                if !wrapped {
+                    use std::result::Result::Ok;
+
+                    let left = line.position_for_index(trailing, line_height).unwrap();
+                    let right = line.position_for_index(3, line_height).unwrap();
+                    for (position, expected) in [
+                        (left, Ok(trailing)),
+                        (point(Pixels::ZERO, left.y), Ok(trailing)),
+                        (point(right.x + px(0.1), right.y), Ok(3)),
+                        (point(width - px(0.1), right.y), Ok(text.len())),
+                        (point(width, right.y), Err(text.len())),
+                        (point(width + px(0.1), right.y), Err(text.len())),
+                    ] {
+                        let layout_hit = layout.closest_index_for_x(position.x);
+                        let line_hit = line.closest_index_for_position(position, line_height);
+                        if layout_hit != expected.unwrap_or_else(|index| index)
+                            || line_hit != expected
+                        {
+                            edge_misses.push(format!(
+                                "{script}, width {wrap_width:?}, x {:?}: layout {layout_hit}, line {line_hit:?}, expected {expected:?}",
+                                position.x
+                            ));
+                        }
+                    }
+                }
+
+                for index in [0, 5, trailing + usize::from(wrapped)] {
+                    let caret = line.position_for_index(index, line_height).unwrap();
+                    assert!(caret.x >= Pixels::ZERO && caret.x <= line.width(), "{text}");
+                    let row_y = if wrapped && index > trailing {
+                        line_height
+                    } else {
+                        Pixels::ZERO
+                    };
+                    assert_eq!(caret.y, row_y, "{text}");
+                    // Wrapped RTL carets sit on the right edge of their glyph.
+                    let dx = if wrapped && index == 5 {
+                        assert_eq!(
+                            line.closest_index_for_position(
+                                point(caret.x + px(0.1), caret.y),
+                                line_height
+                            ),
+                            std::result::Result::Ok(index)
+                        );
+                        px(-0.1)
+                    } else {
+                        px(0.1)
+                    };
+                    assert_eq!(
+                        line.index_for_position(point(caret.x + dx, caret.y), line_height),
+                        std::result::Result::Ok(index),
+                        "{text}, width {wrap_width:?}"
+                    );
+                }
+            }
+        }
+        assert!(edge_misses.is_empty(), "{}", edge_misses.join("\n"));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn rtl_font_lookup_follows_logical_indices() -> Result<()> {
+        let platform = CosmicTextSystem::new("DejaVu Sans");
+        let first = platform.font_id(&gpui::font("DejaVu Sans"))?;
+        let second = platform.font_id(&gpui::Font {
+            weight: gpui::FontWeight::BOLD,
+            ..gpui::font("DejaVu Sans")
+        })?;
+        assert_ne!(first, second);
+        let shape = |text: &str, font_id| {
+            platform.layout_line(
+                text,
+                gpui::px(20.),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            )
+        };
+        // Shape the two faces independently, then place the letters in RTL paint order.
+        let mut layout = shape("\u{05d1}", second);
+        let mut right = shape("\u{05d0}", first);
+        layout.runs[0].glyphs.translate(right.len, Pixels::ZERO);
+        right.runs[0].glyphs.translate(0, layout.width);
+        layout.runs.append(&mut right.runs);
+        layout.width += right.width;
+        layout.len += right.len;
+        let glyphs: Vec<_> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| (glyph.index, run.font_id)))
+            .collect();
+        assert_eq!(glyphs, [(2, second), (0, first)], "{layout:?}");
+        for (index, font_id) in [(0, first), (1, second), (2, second)] {
+            assert_eq!(
+                layout.font_id_for_index(index),
+                Some(font_id),
+                "byte {index}"
+            );
+            let run = layout
+                .runs
+                .iter()
+                .find(|run| run.font_id == font_id)
+                .unwrap();
+            assert_eq!(layout.x_for_index(index), run.glyphs[0].position.x);
+        }
+        assert_eq!(layout.font_id_for_index(4), None);
+
+        let layout = platform.layout_line(
+            "\u{05d0} \u{05d1}",
+            gpui::px(20.),
+            &[
+                FontRun {
+                    len: 3,
+                    font_id: first,
+                },
+                FontRun {
+                    len: 2,
+                    font_id: second,
+                },
+            ],
+        );
+        assert!(layout.x_for_index(0) > layout.x_for_index(3));
+        assert_eq!(layout.font_id_for_index(0), Some(first));
+        assert_eq!(layout.font_id_for_index(3), Some(second));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "font-kit"))]
+    #[test]
+    fn wrapped_rtl_rows_keep_digit_carets() -> Result<()> {
+        use gpui::{TextRun, TextSystem, WindowTextSystem, point, px};
+
+        let platform = Arc::new(CosmicTextSystem::new("DejaVu Sans"));
+        let font = gpui::font("DejaVu Sans");
+        platform
+            .font_id(&font)
+            .context("DejaVu Sans is required; install fonts-dejavu-core")?;
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+        let font_size = px(20.);
+        let line_height = px(24.);
+        for (first, second) in [
+            (
+                "2024 \u{05e9}\u{05dc}\u{05d5}\u{05dd} ",
+                "1987 \u{05e2}\u{05d5}\u{05dc}\u{05dd}",
+            ),
+            (
+                "2024 \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} ",
+                "1987 \u{0628}\u{0643}\u{0645}",
+            ),
+        ] {
+            let text = format!("{first}{second}");
+            let run_for = |text: &str| TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let width_for = |text: &str| {
+                text_system
+                    .layout_line(text, font_size, &[run_for(text)], None)
+                    .width
+            };
+            let width = width_for(first).max(width_for(second)) + px(0.1);
+            let lines = text_system.shape_text(
+                text.clone().into(),
+                font_size,
+                &[run_for(&text)],
+                Some(width),
+                None,
+            )?;
+            let line = &lines[0];
+            let [boundary] = line.wrap_boundaries() else {
+                panic!("expected two rows for {text}");
+            };
+            assert_eq!(
+                line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index,
+                first.len(),
+                "{text}",
+            );
+            for (start, y) in [(0, Pixels::ZERO), (first.len(), line_height)] {
+                // A wrap boundary itself has its caret on the preceding row.
+                for index in start + 1..start + 4 {
+                    let caret = line.position_for_index(index, line_height).unwrap();
+                    assert_eq!(caret.y, y, "{text}");
+                    let hit = point(caret.x + px(0.1), caret.y);
+                    assert_eq!(
+                        line.index_for_position(hit, line_height).ok(),
+                        Some(index),
+                        "{text}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

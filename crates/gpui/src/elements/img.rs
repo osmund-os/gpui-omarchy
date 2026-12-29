@@ -1,9 +1,8 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
-    Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, px,
+    Entity, GlobalElementId, Hitbox, Image, ImageCache, ImageDecodeLimits, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
+    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, element::ElementBox, px,
 };
 use anyhow::{Result, anyhow};
 
@@ -14,10 +13,8 @@ use http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
     http::header::CONTENT_LENGTH,
 };
-use image::{ImageError, ImageFormat};
 use std::{
-    fs,
-    io::{self, Read as _},
+    io,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
@@ -201,7 +198,7 @@ impl StyledImage for Stateful<Img> {
 
 /// An image element.
 pub struct Img {
-    interactivity: Interactivity,
+    interactivity: ElementBox<Interactivity>,
     source: ImageSource,
     style: ImageStyle,
     image_cache: Option<AnyImageCache>,
@@ -211,7 +208,7 @@ pub struct Img {
 #[track_caller]
 pub fn img(source: impl Into<ImageSource>) -> Img {
     Img {
-        interactivity: Interactivity::new(),
+        interactivity: Interactivity::boxed(),
         source: source.into(),
         style: ImageStyle::default(),
         image_cache: None,
@@ -219,13 +216,25 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
 }
 
 impl Img {
-    /// A list of all format extensions currently supported by this img element
+    /// Extensions supported by this application's decoder and SVG renderer.
+    pub fn extensions_for(cx: &App) -> impl Iterator<Item = &'static str> {
+        cx.image_decoder()
+            .extensions()
+            .iter()
+            .copied()
+            .chain(std::iter::once("svg"))
+    }
+
+    /// Legacy extension list for the built-in decoder.
+    #[deprecated(since = "0.4.0", note = "use Img::extensions_for instead")]
     pub fn extensions() -> &'static [&'static str] {
-        // This is the list in [image::ImageFormat::from_extension] + `svg`
-        &[
-            "avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "tga", "dds", "bmp", "ico",
-            "hdr", "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
-        ]
+        use crate::ImageDecoder as _;
+        static EXTENSIONS: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+            let mut extensions = crate::DefaultImageDecoder.extensions().to_vec();
+            extensions.push("svg");
+            extensions
+        });
+        &EXTENSIONS
     }
 
     /// Sets the image cache for the current node.
@@ -285,6 +294,12 @@ impl Element for Img {
         self.interactivity.source_location()
     }
 
+    fn is_translation_safe(&self) -> bool {
+        // Resources can use an application cache, and custom sources run application code.
+        matches!(self.source, ImageSource::Render(_) | ImageSource::Image(_))
+            && self.interactivity.is_translation_safe()
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,
@@ -335,7 +350,7 @@ impl Element for Img {
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time - last_frame_time;
                                             let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
+                                                data.frame_duration(state.frame_index);
 
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
@@ -456,7 +471,8 @@ impl Element for Img {
             global_id,
             inspector_id,
             bounds,
-            bounds.size,
+            // Scroll clamping adds the padding, and an image has no children to scroll.
+            Default::default(),
             window,
             cx,
             |_, _, hitbox, window, cx| {
@@ -501,7 +517,7 @@ impl Element for Img {
                     let new_bounds = self
                         .style
                         .object_fit
-                        .get_bounds(bounds, data.size(layout_state.frame_index));
+                        .fit(bounds, data.render_size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
                         .paint_image(
@@ -552,7 +568,9 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
+            ImageSource::Image(data) => {
+                window.use_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
+            }
         }
     }
 
@@ -572,7 +590,9 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => window.get_asset::<AssetLogger<ImageDecoder>>(data, cx),
+            ImageSource::Image(data) => {
+                window.get_asset::<AssetLogger<MemoryImageLoader>>(data, cx)
+            }
         }
     }
 
@@ -583,7 +603,7 @@ impl ImageSource {
                 cx.remove_asset::<ImgResourceLoader>(resource);
             }
             ImageSource::Custom(_) | ImageSource::Render(_) => {}
-            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
+            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<MemoryImageLoader>>(data),
         }
     }
 
@@ -594,15 +614,15 @@ impl ImageSource {
         match self {
             ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
             ImageSource::Custom(_) | ImageSource::Render(_) => false,
-            ImageSource::Image(data) => cx.has_asset::<AssetLogger<ImageDecoder>>(data),
+            ImageSource::Image(data) => cx.has_asset::<AssetLogger<MemoryImageLoader>>(data),
         }
     }
 }
 
 #[derive(Clone)]
-enum ImageDecoder {}
+enum MemoryImageLoader {}
 
-impl Asset for ImageDecoder {
+impl Asset for MemoryImageLoader {
     type Source = Arc<Image>;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
@@ -611,7 +631,12 @@ impl Asset for ImageDecoder {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
-        async move { source.to_image_data(renderer).map_err(Into::into) }
+        let decoder = cx.image_decoder().clone();
+        async move {
+            source
+                .to_image_data_with(renderer, &*decoder)
+                .map_err(Into::into)
+        }
     }
 }
 
@@ -628,13 +653,19 @@ impl Asset for ImageAssetLoader {
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let client = cx.http_client();
-        // TODO: Can we make SVGs always rescale?
-        // let scale_factor = cx.scale_factor();
+        let fs = cx.file_system().clone();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
+        let decoder = cx.image_decoder().clone();
         async move {
             let bytes = match source.clone() {
-                Resource::Path(path) => read_local_image(&path, MAX_LOCAL_IMAGE_BYTES)?,
+                Resource::Path(path) => {
+                    fs.read(
+                        &path,
+                        crate::file_system::ReadLimit::Bytes(MAX_LOCAL_IMAGE_BYTES),
+                    )
+                    .await?
+                }
                 Resource::Uri(uri) => {
                     fetch_remote_image(client, &uri, MAX_REMOTE_IMAGE_BYTES).await?
                 }
@@ -650,62 +681,23 @@ impl Asset for ImageAssetLoader {
                 }
             };
 
-            if let Ok(format) = image::guess_format(&bytes) {
-                let data = match format {
-                    ImageFormat::Gif => decode_gif_image(&bytes)?,
-                    ImageFormat::WebP => decode_webp_image(&bytes)?,
-                    _ => decode_static_image(&bytes, format)?,
-                };
-
-                Ok(Arc::new(RenderImage::new(data)))
+            if let Some(image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
+                Ok(Arc::new(image))
             } else {
-                svg_renderer
-                    .render_single_frame(&bytes, 1.0)
-                    .map_err(Into::into)
+                let svg = match source {
+                    Resource::Path(path) => svg_renderer.prepare_svg(&bytes, &path, &*fs).await?,
+                    Resource::Uri(_) | Resource::Embedded(_) => svg_renderer.parse_svg(&bytes)?,
+                };
+                svg_renderer.render_svg_image(svg, 1.0).map_err(Into::into)
             }
         }
     }
 }
 
+#[cfg(test)]
 fn read_local_image(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ImageCacheError> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!(
-                "image file {} exceeds the limit of {max_bytes} bytes",
-                path.display()
-            ),
-        )
-    };
-
-    // Opening a named pipe can block forever, so check the file type first.
-    let metadata = fs::metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("image path {} is not a regular file", path.display()),
-        )
-        .into());
-    }
-    if metadata.len() > max_bytes {
-        return Err(too_large().into());
-    }
-
-    // The file can grow after the metadata check, so cap the read too.
-    let file = fs::File::open(path)?;
-    let bytes = read_at_most(file, max_bytes, metadata.len() as usize)?.ok_or_else(too_large)?;
-    Ok(bytes)
-}
-
-/// Returns `None` if `reader` holds more than `max_bytes`. Reads at most one byte past the limit.
-fn read_at_most(
-    reader: impl io::Read,
-    max_bytes: u64,
-    capacity: usize,
-) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::with_capacity(capacity);
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
+    crate::file_system::read_file(path, crate::file_system::ReadLimit::Bytes(max_bytes))
+        .map_err(Into::into)
 }
 
 async fn fetch_remote_image(
@@ -794,7 +786,8 @@ pub enum ImageCacheError {
     Asset(SharedString),
     /// An error that occurred while processing an image.
     #[error("image error: {0}")]
-    Image(Arc<ImageError>),
+    #[cfg(feature = "image")]
+    Image(Arc<image::ImageError>),
     /// An error that occurred while processing an SVG.
     #[error("svg error: {0}")]
     Usvg(Arc<usvg::Error>),
@@ -818,31 +811,24 @@ impl From<usvg::Error> for ImageCacheError {
     }
 }
 
-impl From<image::ImageError> for ImageCacheError {
-    fn from(value: image::ImageError) -> Self {
-        Self::Image(Arc::new(value))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{IntoElement, ParentElement as _, TestAppContext, canvas, div, point, px, size};
-    use image::{Frame, ImageBuffer, Rgba};
-    use smallvec::SmallVec;
+    use crate::file_system::read_at_most;
+    use crate::{
+        Corners, DevicePixels, IntoElement, ParentElement as _, TestAppContext, canvas, div, point,
+        px, size,
+    };
+    use std::{fs, io::Read as _};
 
     const TEST_IMG_ID: &str = "test-img";
 
     fn test_image(frame_count: usize) -> Arc<RenderImage> {
-        let frame = Frame::new(ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])));
-        Arc::new(RenderImage::new(SmallVec::from_iter(
-            (0..frame_count).map(|_| frame.clone()),
-        )))
+        Arc::new(RenderImage::for_test(frame_count, 1, 1))
     }
 
     fn test_image_with_size(width: u32, height: u32) -> Arc<RenderImage> {
-        let frame = Frame::new(ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0])));
-        Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)))
+        Arc::new(RenderImage::for_test(1, width, height))
     }
 
     /// Overwrites the cached `frame_index` of the sibling `img` during paint.
@@ -963,6 +949,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn svg_image_object_fit_uses_the_display_size(cx: &mut TestAppContext) {
+        let renderer = cx.update(|cx| cx.svg_renderer());
+        let image = renderer.render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>"#,
+            1.,
+        ).unwrap();
+        let window = &mut cx.add_empty_window();
+        for (fit, origin) in [
+            (ObjectFit::None, point(px(0.), px(0.))),
+            (ObjectFit::ScaleDown, point(px(3.), px(3.))),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .size(px(30.))
+                    .object_fit(fit)
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .unwrap();
+                let expected = Bounds::new(origin, size(px(24.), px(24.)));
+                assert_eq!(sprite.bounds, expected.scale(window.scale_factor()));
+                assert_eq!(
+                    sprite.tile.bounds.size,
+                    expected
+                        .scale(window.scale_factor())
+                        .size
+                        .map(|side| crate::DevicePixels(side.0 as i32))
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -985,6 +1008,74 @@ mod tests {
             )
         });
         assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn image_crop_narrower_than_half_a_texel_keeps_one_texel(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(2.), px(32.)), |_, _| {
+            img(ImageSource::Render(test_image_with_size(1, 4)))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        });
+
+        window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("narrow image should paint a sprite");
+            assert_eq!(
+                sprite.tile.bounds.size,
+                size(DevicePixels(1), DevicePixels(4))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn image_crop_at_far_edge_stays_inside_source_tile(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(4, 4);
+        window.draw(point(px(0.), px(0.)), size(px(16.), px(16.)), |_, _| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let image_bounds = Bounds::new(bounds.origin, size(px(16.), px(16.)));
+                    let crop = Bounds::new(
+                        bounds.origin + point(px(14.), px(14.)),
+                        size(px(2.), px(2.)),
+                    );
+                    for bounds in [image_bounds, crop] {
+                        window
+                            .paint_image(
+                                bounds,
+                                image_bounds,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            )
+                            .unwrap();
+                    }
+                },
+            )
+            .size_full()
+        });
+
+        window.update(|window, _| {
+            let [full, cropped] = window.rendered_frame.scene.polychrome_sprites.as_slice() else {
+                panic!("expected full and cropped sprites");
+            };
+            assert_eq!(
+                cropped.tile.bounds,
+                Bounds::new(
+                    full.tile.bounds.origin + point(DevicePixels(3), DevicePixels(3)),
+                    size(DevicePixels(1), DevicePixels(1)),
+                )
+            );
+        });
     }
 
     #[gpui::test]
@@ -1202,6 +1293,103 @@ mod tests {
                 *timeout.lock().unwrap(),
                 Some(RequestTimeout(REMOTE_IMAGE_TIMEOUT))
             );
+        }
+
+        #[test]
+        fn headless_decoder_handles_resources_and_declared_formats() {
+            use crate::{ImageDecoder, ImageFormat, ImageFrame};
+
+            struct Decoder([ImageFormat; 1]);
+
+            impl ImageDecoder for Decoder {
+                fn formats(&self) -> &[ImageFormat] {
+                    &self.0
+                }
+
+                fn extensions(&self) -> &'static [&'static str] {
+                    &["custom"]
+                }
+
+                fn decode(
+                    &self,
+                    bytes: &[u8],
+                    format: Option<&ImageFormat>,
+                    limits: ImageDecodeLimits,
+                ) -> Result<Option<RenderImage>> {
+                    assert_eq!(limits.max_image_bytes, 512 * 1024 * 1024);
+                    assert_eq!(limits.max_frame_bytes, 128 * 1024 * 1024);
+                    assert_eq!(bytes, b"custom");
+                    let pixel = match format {
+                        None => vec![1, 2, 3, 255],
+                        Some(format) if self.formats().contains(format) => vec![4, 5, 6, 255],
+                        Some(other) => panic!("unexpected format: {other:?}"),
+                    };
+                    Ok(Some(RenderImage::from_frames([ImageFrame::from_bgra(
+                        1,
+                        1,
+                        pixel,
+                        Duration::ZERO,
+                    )?])))
+                }
+            }
+
+            let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
+            let resource = Resource::Uri(test_uri());
+            let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
+            let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));
+            cx.update(|cx| {
+                cx.set_image_decoder(Arc::new(Decoder([format])));
+                assert!(Img::extensions_for(cx).eq(["custom", "svg"]));
+                cx.set_http_client(client_with_response(200, None, || {
+                    AsyncBody::from("custom")
+                }));
+                assert!(cx.fetch_asset::<ImageAssetLoader>(&resource).is_none());
+                assert!(cx.fetch_asset::<MemoryImageLoader>(&image).is_none());
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let resource = cx
+                    .fetch_asset::<ImageAssetLoader>(&resource)
+                    .unwrap()
+                    .unwrap();
+                let image = cx
+                    .fetch_asset::<MemoryImageLoader>(&image)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resource.as_bytes(0).unwrap(), [1, 2, 3, 255]);
+                assert_eq!(image.as_bytes(0).unwrap(), [4, 5, 6, 255]);
+            });
+        }
+
+        #[crate::test]
+        fn decoder_error_does_not_fall_back_to_svg(cx: &mut TestAppContext) {
+            struct Reject;
+            impl crate::ImageDecoder for Reject {
+                fn decode(
+                    &self,
+                    _: &[u8],
+                    _: Option<&crate::ImageFormat>,
+                    _: ImageDecodeLimits,
+                ) -> Result<Option<RenderImage>> {
+                    anyhow::bail!("rejected")
+                }
+            }
+
+            cx.update(|cx| cx.set_image_decoder(Arc::new(Reject)));
+            let source = Resource::Uri(test_uri());
+            cx.update(|cx| {
+                cx.set_http_client(client_with_response(200, None, || {
+                    AsyncBody::from(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+                    )
+                }));
+                assert!(cx.fetch_asset::<ImageAssetLoader>(&source).is_none());
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let result = cx.fetch_asset::<ImageAssetLoader>(&source).unwrap();
+                assert!(matches!(result, Err(ImageCacheError::Other(err)) if err.to_string() == "rejected"));
+            });
         }
     }
 }
