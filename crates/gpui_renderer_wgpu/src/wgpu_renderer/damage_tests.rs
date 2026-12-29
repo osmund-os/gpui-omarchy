@@ -173,6 +173,7 @@ impl Ui {
                 let x = column as f32 * 9. + 10.;
                 let size = tile.bounds.size;
                 scene.insert_primitive(MonochromeSprite {
+                    edge_fade: [0.; 4],
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     tile,
@@ -214,6 +215,7 @@ impl Ui {
         }
         let icon = at(170., 15., 24., 10.);
         scene.insert_primitive(MonochromeSprite {
+            edge_fade: [0.; 4],
             order: 0,
             animation: SpriteAnimationId::NONE,
             tile: mono_glyph(atlas, 41),
@@ -264,6 +266,7 @@ impl Ui {
         if let Some(label) = self.label {
             let tile = mono_glyph(atlas, label);
             scene.insert_primitive(MonochromeSprite {
+                edge_fade: [0.; 4],
                 order: 0,
                 animation: SpriteAnimationId::NONE,
                 tile,
@@ -933,6 +936,7 @@ fn sprite_comes_and_goes(x: f32, width: f32, offset: f32) -> anyhow::Result<bool
     empty.finish();
     let mut scene = Scene::default();
     scene.insert_primitive(MonochromeSprite {
+        edge_fade: [0.; 4],
         order: 0,
         animation: SpriteAnimationId::NONE,
         tile: mono_glyph(&screen.atlas, 2),

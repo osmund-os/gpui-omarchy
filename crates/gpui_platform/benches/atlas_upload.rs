@@ -223,6 +223,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
     let mut scene = Scene::default();
     match tile.texture_id.kind {
         AtlasTextureKind::Monochrome => scene.insert_primitive(MonochromeSprite {
+            edge_fade: [0.; 4],
             order: 0,
             animation: gpui::SpriteAnimationId::NONE,
             tile,

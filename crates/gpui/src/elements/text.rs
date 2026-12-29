@@ -1,8 +1,8 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -606,8 +606,10 @@ struct TextLayoutInner {
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
+    fade_width_limit: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+    fade_alignment: Cell<Option<(TextAlign, bool)>>,
 }
 
 /// What a text element's size depends on, and where its measurement is stored for
@@ -703,6 +705,7 @@ impl TextMeasure {
                 });
 
                 match text_overflow {
+                    TextOverflow::Fade(_) => (None, "".into(), TruncateFrom::End),
                     TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
                     TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
                     TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
@@ -711,10 +714,20 @@ impl TextMeasure {
                 (None, "".into(), TruncateFrom::End)
             };
 
+        let fade_width_limit = if matches!(text_style.text_overflow, Some(TextOverflow::Fade(_))) {
+            known_dimensions.width.or(match available_space.width {
+                crate::AvailableSpace::Definite(width) => Some(width),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
         if let Some(text_layout) = element_state.0.borrow().as_ref()
             && let Some(size) = text_layout.size
             && wrap_width == text_layout.wrap_width
             && truncate_width == text_layout.truncate_width
+            && fade_width_limit == text_layout.fade_width_limit
         {
             return size;
         }
@@ -783,6 +796,9 @@ impl TextMeasure {
             size.height += line_size.height;
             size.width = size.width.max(line_size.width).ceil();
         }
+        if let Some(width) = fade_width_limit {
+            size.width = size.width.min(width);
+        }
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
@@ -790,8 +806,10 @@ impl TextMeasure {
                 line_height,
                 wrap_width,
                 truncate_width,
+                fade_width_limit,
                 size: Some(size),
                 bounds: None,
+                fade_alignment: Cell::new(None),
             });
         }
         size
@@ -814,9 +832,20 @@ impl TextLayoutInner {
             line_height: self.line_height,
             wrap_width: self.wrap_width,
             truncate_width: self.truncate_width,
+            fade_width_limit: self.fade_width_limit,
             size: self.size,
             bounds: None,
+            fade_alignment: Cell::new(None),
         }
+    }
+
+    fn row_x_offset(&self, line: &WrappedLine, y: Pixels, bounds: Bounds<Pixels>) -> Pixels {
+        let Some((align, align_fade)) = self.fade_alignment.get() else {
+            return Pixels::ZERO;
+        };
+        let width = bounds.size.width;
+        let align = line.faded_alignment(align, Some(width), self.line_height, align_fade);
+        line.row_x_offset((y / self.line_height) as usize, align, width)
     }
 }
 
@@ -909,32 +938,45 @@ impl TextLayout {
             .context("prepaint has not been performed")?;
 
         let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
         let text_style = window.text_style();
-        for line in &element_state.lines {
-            if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
-                line.paint_background(
-                    line_origin,
-                    line_height,
-                    text_style.text_align,
-                    Some(bounds),
-                    window,
-                    cx,
-                )
-                .log_err();
+        let mut paint = |window: &mut Window| {
+            let mut line_origin = bounds.origin;
+            for line in &element_state.lines {
+                if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
+                    line.paint_background(
+                        line_origin,
+                        line_height,
+                        text_style.text_align,
+                        Some(bounds),
+                        window,
+                        cx,
+                    )
+                    .log_err();
+                }
+                if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
+                    line.paint(
+                        line_origin,
+                        line_height,
+                        text_style.text_align,
+                        Some(bounds),
+                        window,
+                        cx,
+                    )
+                    .log_err();
+                }
+                line_origin.y += line.size(line_height).height;
             }
-            if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
-                line.paint(
-                    line_origin,
-                    line_height,
-                    text_style.text_align,
-                    Some(bounds),
-                    window,
-                    cx,
-                )
-                .log_err();
-            }
-            line_origin.y += line.size(line_height).height;
+        };
+        if let Some(TextOverflow::Fade(width)) = text_style.text_overflow {
+            window.with_text_fade(bounds, width, |window| {
+                element_state
+                    .fade_alignment
+                    .set(Some((text_style.text_align, window.align_faded_text())));
+                paint(window);
+            });
+        } else {
+            element_state.fade_alignment.set(None);
+            paint(window);
         }
         Ok(())
     }
@@ -962,7 +1004,9 @@ impl TextLayout {
                 line_origin.y = line_bottom;
                 line_start_ix += line.len() + 1;
             } else {
-                let position_within_line = position - line_origin;
+                let mut position_within_line = position - line_origin;
+                position_within_line.x -=
+                    element_state.row_x_offset(line, position_within_line.y, bounds);
                 match line.index_for_position(position_within_line, line_height) {
                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
@@ -997,7 +1041,9 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                let mut position = line.position_for_index(ix_within_line, line_height)?;
+                position.x += element_state.row_x_offset(line, position.y, bounds);
+                return Some(line_origin + position);
             }
         }
 
@@ -1097,10 +1143,12 @@ pub struct InteractiveText {
     click_listener:
         Option<Box<dyn Fn(&[Range<usize>], InteractiveTextClickEvent, &mut Window, &mut App)>>,
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
-    tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
+    tooltip_builder: Option<Rc<InteractiveTextTooltipBuilder>>,
     tooltip_id: Option<TooltipId>,
     clickable_ranges: Vec<Range<usize>>,
 }
+
+type InteractiveTextTooltipBuilder = dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>;
 
 struct InteractiveTextClickEvent {
     mouse_down_index: usize,
@@ -1113,7 +1161,48 @@ pub struct InteractiveTextState {
     mouse_down_index: Rc<Cell<Option<usize>>>,
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_source: Option<Rc<RefCell<InteractiveTextTooltipSource>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
+}
+
+#[derive(Default)]
+struct InteractiveTextTooltipSource {
+    latest: Option<InteractiveTextTooltipLayout>,
+    presented: Option<InteractiveTextTooltipLayout>,
+}
+
+struct InteractiveTextTooltipLayout {
+    hitbox_id: crate::HitboxId,
+    layout: TextLayout,
+    builder: Rc<InteractiveTextTooltipBuilder>,
+}
+
+impl InteractiveTextTooltipSource {
+    fn update(&mut self, latest: InteractiveTextTooltipLayout, window: &Window) {
+        // A draw can replace the rendered frame before the pointer frame is presented.
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|source| window.has_text_tooltip_hitbox(source.hitbox_id))
+        {
+            self.presented = self.latest.take();
+        }
+        self.latest = Some(latest);
+    }
+
+    fn layout_and_index_for_pointer(
+        &self,
+        window: &Window,
+    ) -> Option<(&InteractiveTextTooltipLayout, usize)> {
+        [&self.latest, &self.presented]
+            .into_iter()
+            .flatten()
+            .find_map(|source| {
+                let position = window.text_tooltip_pointer_position(source.hitbox_id)?;
+                let index = source.layout.index_for_position(position).ok()?;
+                Some((source, index))
+            })
+    }
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1223,12 +1312,16 @@ impl Element for InteractiveText {
                         // If there is no longer a tooltip builder, remove the active tooltip.
                         interactive_state.long_press_tooltip_active.set(false);
                         interactive_state.active_tooltip.take();
+                        interactive_state.tooltip_source = None;
                     }
                 }
 
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                if self.tooltip_builder.is_some() {
+                    window.track_text_tooltip_hitbox(hitbox.id);
+                }
                 (hitbox, interactive_state)
             },
         )
@@ -1244,12 +1337,14 @@ impl Element for InteractiveText {
         window: &mut Window,
         cx: &mut App,
     ) {
+        self.text
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
         window.with_element_state::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
-                let interactive_state = interactive_state.unwrap_or_default();
+                let mut interactive_state = interactive_state.unwrap_or_default();
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1325,29 +1420,39 @@ impl Element for InteractiveText {
 
                 if let Some(tooltip_builder) = self.tooltip_builder.clone() {
                     let active_tooltip = interactive_state.active_tooltip.clone();
+                    let source = interactive_state
+                        .tooltip_source
+                        .get_or_insert_with(Default::default);
+                    source.borrow_mut().update(
+                        InteractiveTextTooltipLayout {
+                            hitbox_id: hitbox.id,
+                            layout: text_layout.clone(),
+                            builder: tooltip_builder,
+                        },
+                        window,
+                    );
                     let build_tooltip = Rc::new({
-                        let tooltip_is_hoverable = false;
-                        let text_layout = text_layout.clone();
+                        let source = source.clone();
                         move |window: &mut Window, cx: &mut App| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .ok()
-                                .and_then(|position| tooltip_builder(position, window, cx))
-                                .map(|view| (view, tooltip_is_hoverable))
+                            let (builder, index) = {
+                                let source = source.borrow();
+                                let (layout, index) =
+                                    source.layout_and_index_for_pointer(window)?;
+                                (layout.builder.clone(), index)
+                            };
+                            builder(index, window, cx).map(|view| (view, false))
                         }
                     });
 
-                    // Use bounds instead of testing hitbox since this is called during prepaint.
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
-                        let text_layout = text_layout.clone();
+                        let source = source.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
-                                && source_bounds.contains(&window.mouse_position())
-                                && pending_mouse_down.get().is_none()
+                            pending_mouse_down.get().is_none()
+                                && source
+                                    .borrow()
+                                    .layout_and_index_for_pointer(window)
+                                    .is_some()
                         }
                     });
 
@@ -1375,9 +1480,6 @@ impl Element for InteractiveText {
                         window,
                     );
                 }
-
-                self.text
-                    .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
 
                 ((), interactive_state)
             },
