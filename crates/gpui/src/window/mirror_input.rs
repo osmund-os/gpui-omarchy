@@ -223,18 +223,25 @@ impl MirrorInput {
 }
 
 impl Window {
+    pub(crate) fn mirror_mask_depth(&self) -> usize {
+        self.mirror.raw_mask_depth()
+    }
+
     pub(crate) fn with_mirror_hitbox_range<R>(
         &mut self,
         range: Range<usize>,
+        prepaint_mask_depth: usize,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let previous = (
             self.mirror.scope,
             self.mirror.hitbox_start,
             self.mirror.hitbox_end,
+            self.mirror.mask_depths,
         );
         self.mirror.hitbox_start = range.start;
         self.mirror.hitbox_end = range.end;
+        self.mirror.mask_depths = (prepaint_mask_depth, self.mirror.raw_mask_depth());
         if self.mirror.enabled {
             let delta = self.mirror.region_delta();
             let scope = self
@@ -254,6 +261,7 @@ impl Window {
             self.mirror.scope,
             self.mirror.hitbox_start,
             self.mirror.hitbox_end,
+            self.mirror.mask_depths,
         ) = previous;
         result
     }
@@ -266,9 +274,16 @@ impl Window {
         let Some(scope) = self.mirror.scope else {
             return;
         };
+        let presentation = self
+            .mirror
+            .region_delta()
+            .zip(self.present_scope)
+            .map(|(delta, paint)| (delta, paint, self.scale_factor()));
+        let (prepaint_mask_depth, paint_mask_depth) = self.mirror.mask_depths;
         let mut changed = false;
+        let pointer = &mut self.next_frame.pointer;
         for index in range {
-            let hitbox = &self.next_frame.pointer.hitboxes[index];
+            let hitbox = &pointer.hitboxes[index];
             if inside.is_some_and(|bounds| {
                 hitbox.bounds.left() < bounds.left()
                     || hitbox.bounds.top() < bounds.top()
@@ -281,9 +296,35 @@ impl Window {
                 .mirror
                 .bounds(hitbox.bounds.intersect(&hitbox.content_mask.bounds))
                 .intersect(&self.mirror.physical_mask());
-            let input = &mut self.next_frame.pointer.mirror_input;
+            let input = &mut pointer.mirror_input;
             changed |= input.bounds(index, hitbox) != physical;
             input.stamp(index, scope, physical);
+            if let Some((delta, paint, scale_factor)) = presentation
+                && let Some(hit) = pointer.presented_hitboxes.get_mut(&hitbox.id)
+                && hit.scope.map == paint.map
+            {
+                let masks = &pointer.presented_raw_masks[hit.raw_masks.clone()];
+                // Paint already clipped to its ancestors, whose masks can differ by phase.
+                let local_masks = &masks[prepaint_mask_depth.min(masks.len())..];
+                let applied = self
+                    .mirror
+                    .raw_masks()
+                    .skip(paint_mask_depth.min(self.mirror.raw_mask_depth()))
+                    .zip(local_masks)
+                    .take_while(|(painted, prepaint)| painted == *prepaint)
+                    .count();
+                let clip = local_masks[applied..]
+                    .iter()
+                    .fold(paint.clip, |clip, mask| {
+                        let moved = mask.raw + point(delta, Pixels::ZERO);
+                        clip.intersect(&mask.map.map_or(moved, |map| map.bounds(moved)))
+                    });
+                // Paint covers whole device pixels, including at fractional clip edges.
+                let clip = Self::cover_bounds_at_scale(clip, scale_factor)
+                    .map(|value| px(value.0 / scale_factor));
+                changed |= hit.scope.clip != clip;
+                hit.scope.clip = clip;
+            }
         }
         if changed {
             self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);

@@ -88,9 +88,12 @@ mod memory;
 mod memory_tests;
 mod mirror;
 mod present;
+mod scene_snapshot;
 mod text_fade;
 pub use present::PresentTransform;
+use present::PresentedHitbox;
 pub(crate) use present::{PresentMap, PresentScope};
+pub use scene_snapshot::SceneSnapshot;
 use text_fade::text_edge_fade;
 mod mirror_coordinates;
 mod mirror_dash;
@@ -116,7 +119,7 @@ pub use native_view::{NativeView, NativeViewId};
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
-use self::mirror::{Mirror, MirrorUnit};
+use self::mirror::{Mirror, MirrorUnit, PresentedRawMask};
 use self::mirror_coordinates::MirrorCapture;
 use self::mirror_input::MirrorInput;
 use self::mirror_quad::MirrorQuad;
@@ -1175,7 +1178,7 @@ impl Hitbox {
         let position = frame
             .presented_hitboxes
             .get(&self.id)
-            .map_or(position, |scope| scope.map.point(position));
+            .map_or(position, |hit| hit.scope.map.point(position));
         let hit_test = frame.hit_test(position);
         hit_test
             .ids
@@ -1391,7 +1394,7 @@ pub(crate) struct Frame {
     pointer_capture_request: Option<PointerCaptureRequest>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     non_translatable_prepaint_count: usize,
-    present_scope_count: usize,
+    replay_barrier_count: usize,
     group_hitbox_count: usize,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
@@ -1422,7 +1425,7 @@ pub(crate) struct PrepaintStateIndex {
     tooltips_index: usize,
     deferred_draws_index: usize,
     non_translatable_prepaint_count: usize,
-    present_scope_count: usize,
+    replay_barrier_count: usize,
     dispatch_tree_index: usize,
     dispatch_parent: Option<DispatchNodeId>,
     accessed_element_states_index: usize,
@@ -1432,7 +1435,7 @@ pub(crate) struct PrepaintStateIndex {
 
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
-    present_scope_count: usize,
+    replay_barrier_count: usize,
     scene_index: usize,
     #[cfg(any(test, feature = "test-support", feature = "devtools"))]
     debug_bounds_index: usize,
@@ -1505,7 +1508,8 @@ impl ReplayOffset {
 pub(crate) struct PointerFrame {
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     present_listeners: FxHashMap<usize, PresentMap>,
-    presented_hitboxes: FxHashMap<HitboxId, PresentScope>,
+    presented_hitboxes: FxHashMap<HitboxId, PresentedHitbox>,
+    presented_raw_masks: Vec<PresentedRawMask>,
     text_tooltip_hitboxes: FxHashMap<HitboxId, usize>,
     pub(crate) hitboxes: Vec<Hitbox>,
     inert_hitboxes: FxHashSet<HitboxId>,
@@ -1540,6 +1544,7 @@ impl PointerFrame {
         self.mouse_listeners.clear();
         self.present_listeners.clear();
         self.presented_hitboxes.clear();
+        self.presented_raw_masks.clear();
         self.text_tooltip_hitboxes.clear();
         self.hitboxes.clear();
         self.inert_hitboxes.clear();
@@ -1662,7 +1667,7 @@ impl Frame {
             pointer_capture_request: None,
             deferred_draws: Vec::new(),
             non_translatable_prepaint_count: 0,
-            present_scope_count: 0,
+            replay_barrier_count: 0,
             group_hitbox_count: 0,
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
@@ -1701,7 +1706,7 @@ impl Frame {
         self.pointer_capture_request = None;
         self.deferred_draws.clear();
         self.non_translatable_prepaint_count = 0;
-        self.present_scope_count = 0;
+        self.replay_barrier_count = 0;
         self.group_hitbox_count = 0;
         self.tab_stops.clear();
         self.focus = None;
@@ -5265,7 +5270,11 @@ impl Window {
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
-        let scale_factor = self.scale_factor();
+        Self::cover_bounds_at_scale(bounds, self.scale_factor())
+    }
+
+    #[inline]
+    fn cover_bounds_at_scale(bounds: Bounds<Pixels>, scale_factor: f32) -> Bounds<ScaledPixels> {
         let left = floor_to_device_pixel(bounds.left().0, scale_factor);
         let top = floor_to_device_pixel(bounds.top().0, scale_factor);
         // Rounding outward would turn an empty region into a 1px strip at
@@ -6513,7 +6522,7 @@ impl Window {
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
             non_translatable_prepaint_count: self.next_frame.non_translatable_prepaint_count,
-            present_scope_count: self.next_frame.present_scope_count,
+            replay_barrier_count: self.next_frame.replay_barrier_count,
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             dispatch_parent: self.next_frame.dispatch_tree.active_node_id(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
@@ -6541,11 +6550,11 @@ impl Window {
             [range.start.deferred_draws_index..range.end.deferred_draws_index]
             .iter()
             .any(|draw| {
-                // Replay cannot restore transformed hitboxes or listener coordinates.
-                draw.prepaint_range.start.present_scope_count
-                    != draw.prepaint_range.end.present_scope_count
-                    || draw.paint_range.start.present_scope_count
-                        != draw.paint_range.end.present_scope_count
+                // Replay cannot restore transformed input or revalidate a snapshot.
+                draw.prepaint_range.start.replay_barrier_count
+                    != draw.prepaint_range.end.replay_barrier_count
+                    || draw.paint_range.start.replay_barrier_count
+                        != draw.paint_range.end.replay_barrier_count
                     || !draw.accessed_entities.is_disjoint(&self.directly_notified)
                     || !draw.accessed_entities.is_disjoint(pending)
                     || self.deferred_draws_need_prepaint(&draw.prepaint_range, pending)
@@ -6666,7 +6675,7 @@ impl Window {
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
-            present_scope_count: self.next_frame.present_scope_count,
+            replay_barrier_count: self.next_frame.replay_barrier_count,
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support", feature = "devtools"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
@@ -6699,8 +6708,8 @@ impl Window {
         coverage: Bounds<ScaledPixels>,
     ) -> bool {
         if self.present_scope.is_some()
-            || prepaint.start.present_scope_count != prepaint.end.present_scope_count
-            || paint.start.present_scope_count != paint.end.present_scope_count
+            || prepaint.start.replay_barrier_count != prepaint.end.replay_barrier_count
+            || paint.start.replay_barrier_count != paint.end.replay_barrier_count
         {
             return false;
         }
@@ -6986,7 +6995,8 @@ impl Window {
             if let Some(scope) = &mut self.present_scope {
                 scope.clip = scope.visible_bounds(self.mirror.bounds(mask.bounds));
             }
-            self.mirror.push_mask(mask.bounds);
+            self.mirror
+                .push_mask(mask.bounds, previous_present.map(|scope| scope.map));
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);
@@ -7071,7 +7081,9 @@ impl Window {
             let pointer = &mut self.next_frame.pointer;
             for hitbox in pointer.hitboxes.drain(index.hitboxes_index..) {
                 pointer.inert_hitboxes.remove(&hitbox.id);
-                pointer.presented_hitboxes.remove(&hitbox.id);
+                if let Some(hit) = pointer.presented_hitboxes.remove(&hitbox.id) {
+                    pointer.presented_raw_masks.truncate(hit.raw_masks.start);
+                }
                 pointer.text_tooltip_hitboxes.remove(&hitbox.id);
             }
             self.next_frame
@@ -8678,9 +8690,17 @@ impl Window {
         if self.modal_inert() {
             self.next_frame.pointer.inert_hitboxes.insert(id);
         }
-        self.next_frame.pointer.hitboxes.push(hitbox.clone());
+        let pointer = &mut self.next_frame.pointer;
+        pointer.hitboxes.push(hitbox.clone());
         if let Some(scope) = self.present_scope {
-            self.next_frame.pointer.presented_hitboxes.insert(id, scope);
+            let start = pointer.presented_raw_masks.len();
+            if self.mirror.enabled {
+                pointer.presented_raw_masks.extend(self.mirror.raw_masks());
+            }
+            let raw_masks = start..pointer.presented_raw_masks.len();
+            pointer
+                .presented_hitboxes
+                .insert(id, PresentedHitbox { scope, raw_masks });
         }
         hitbox
     }
