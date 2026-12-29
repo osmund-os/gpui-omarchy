@@ -20,23 +20,6 @@ mod test;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 mod visual_test;
 
-#[cfg(all(
-    feature = "screen-capture",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd",)
-))]
-pub mod scap_screen_capture;
-
-#[cfg(all(
-    any(target_os = "windows", target_os = "linux"),
-    feature = "screen-capture"
-))]
-pub(crate) type PlatformScreenCaptureFrame = scap::frame::Frame;
-#[cfg(not(feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame = ();
-#[cfg(all(target_os = "macos", feature = "screen-capture"))]
-pub(crate) type PlatformScreenCaptureFrame =
-    objc2_core_foundation::CFRetained<objc2_core_video::CVImageBuffer>;
-
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds, Corners,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Edges, ExternalDragPayload, Font,
@@ -180,7 +163,7 @@ pub enum ActivationPolicy {
 pub(crate) use test::*;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
+pub use test::TestDispatcher;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use threaded_dispatcher::ThreadedDispatcher;
@@ -434,22 +417,6 @@ pub trait Platform: 'static {
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
-    }
-
-    fn is_screen_capture_supported(&self) -> bool {
-        false
-    }
-
-    fn screen_capture_sources(
-        &self,
-    ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        let (sources_tx, sources_rx) = oneshot::channel();
-        sources_tx
-            .send(Err(anyhow::anyhow!(
-                "gpui was compiled without the screen-capture feature"
-            )))
-            .ok();
-        sources_rx
     }
 
     fn open_window(
@@ -812,42 +779,6 @@ pub enum ThermalState {
     /// System is critically constrained, minimize all resource usage
     Critical,
 }
-
-/// Metadata for a given [ScreenCaptureSource]
-#[derive(Clone)]
-pub struct SourceMetadata {
-    /// Opaque identifier of this screen.
-    pub id: u64,
-    /// Human-readable label for this source.
-    pub label: Option<SharedString>,
-    /// Whether this source is the main display.
-    pub is_main: Option<bool>,
-    /// Video resolution of this source.
-    pub resolution: Size<DevicePixels>,
-}
-
-/// A source of on-screen video content that can be captured.
-pub trait ScreenCaptureSource {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-
-    /// Start capture video from this source, invoking the given callback
-    /// with each frame.
-    fn stream(
-        &self,
-        foreground_executor: &ForegroundExecutor,
-        frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
-    ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>>;
-}
-
-/// A video stream captured from a screen.
-pub trait ScreenCaptureStream {
-    /// Returns metadata for this source.
-    fn metadata(&self) -> Result<SourceMetadata>;
-}
-
-/// A frame of video captured from a screen.
-pub struct ScreenCaptureFrame(pub PlatformScreenCaptureFrame);
 
 /// An opaque identifier for a hardware display
 #[derive(PartialEq, Eq, Hash, Copy, Clone)]
@@ -1880,6 +1811,26 @@ pub trait PlatformDispatcher: Send + Sync {
 
 #[expect(missing_docs)]
 pub trait PlatformTextSystem: Send + Sync {
+    /// Resolves a generic SVG font family to a platform family name.
+    fn generic_svg_font_family(&self, _family: crate::SvgFontFamily) -> Option<SharedString> {
+        None
+    }
+
+    /// Returns the collection index of a face whose bytes are shared by `font_data`.
+    fn svg_font_index(&self, _id: FontId) -> u32 {
+        0
+    }
+
+    /// Finds a fallback face covering the character, skipping faces used by this run.
+    fn svg_fallback_font(
+        &self,
+        _id: FontId,
+        _character: char,
+        _excluded: &[FontId],
+    ) -> Option<FontId> {
+        None
+    }
+
     /// Returns the namespace shared by this snapshot's font identities.
     fn text_epoch(&self) -> usize {
         0
@@ -2107,7 +2058,10 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
 pub enum AtlasKey {
     Glyph(RenderGlyphParams),
     Svg(RenderSvgParams),
+    SvgBytes(RenderSvgParams),
+    SvgExternal(RenderSvgParams),
     Image(RenderImageParams),
+    SvgImage(crate::ImageId, Size<DevicePixels>),
 }
 
 impl AtlasKey {
@@ -2123,8 +2077,10 @@ impl AtlasKey {
                     AtlasTextureKind::Monochrome
                 }
             }
-            AtlasKey::Svg(_) => AtlasTextureKind::Monochrome,
-            AtlasKey::Image(_) => AtlasTextureKind::Polychrome,
+            AtlasKey::Svg(_) | AtlasKey::SvgBytes(_) | AtlasKey::SvgExternal(_) => {
+                AtlasTextureKind::Monochrome
+            }
+            AtlasKey::Image(_) | AtlasKey::SvgImage(..) => AtlasTextureKind::Polychrome,
         }
     }
 }
@@ -2147,14 +2103,44 @@ impl From<RenderImageParams> for AtlasKey {
     }
 }
 
+/// A monochrome raster with its unscaled SVG dimensions.
+pub type SvgAtlasRaster<'a> = (Size<DevicePixels>, Cow<'a, [u8]>, Size<f32>);
+
+/// The atlas tile and any SVG dimensions recorded when it was inserted.
+pub type SvgAtlasTile = (AtlasTile, Option<Size<f32>>);
+
+type AtlasRaster<'a> = (Size<DevicePixels>, Cow<'a, [u8]>, Option<Size<f32>>);
+
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
+    /// Maximum width or height of a texture in this atlas.
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(8192)
+    }
+
     /// The builder runs with the atlas locked and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+    /// Inserts a monochrome SVG tile together with its intrinsic dimensions.
+    /// Atlases that only implement the generic builder can return no dimensions on a hit.
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        let mut intrinsic_size = None;
+        let tile = self.get_or_insert_with(key, &mut || {
+            Ok(build()?.map(|(size, bytes, intrinsic)| {
+                intrinsic_size = Some(intrinsic);
+                (size, bytes)
+            }))
+        })?;
+        Ok(tile.map(|tile| (tile, intrinsic_size)))
+    }
+
     fn remove(&self, key: &AtlasKey);
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
@@ -2229,7 +2215,7 @@ impl AtlasInvalidationFlag {
 
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, SvgAtlasTile>,
     /// The draw that last used each tile, as far as [`Self::mark_used`] was told.
     last_used: FxHashMap<(AtlasTextureId, TileId), u64>,
     last_marked_draw: u64,
@@ -2311,6 +2297,27 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        let entry = self.get_or_insert_entry_with(key, || {
+            Ok(build()?.map(|(size, bytes)| (size, bytes, None)))
+        })?;
+        Ok(entry.map(|(tile, _)| tile))
+    }
+
+    pub fn get_or_insert_svg_with<'a>(
+        &mut self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        self.get_or_insert_entry_with(key, || {
+            Ok(build()?.map(|(size, bytes, intrinsic_size)| (size, bytes, Some(intrinsic_size))))
+        })
+    }
+
+    fn get_or_insert_entry_with<'a>(
+        &mut self,
+        key: AtlasKey,
+        mut build: impl FnMut() -> Result<Option<AtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
         if let AtlasKey::Glyph(params) = &key {
             let epoch = params.font_id.text_epoch();
             anyhow::ensure!(epoch >= self.text_epoch, "stale text epoch atlas insertion");
@@ -2325,23 +2332,23 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes)) = build()? else {
+                let Some((size, bytes, intrinsic_size)) = build()? else {
                     return Ok(None);
                 };
-                let is_image = matches!(entry.key(), AtlasKey::Image(_));
+                let is_image = matches!(entry.key(), AtlasKey::Image(_) | AtlasKey::SvgImage(..));
                 let tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
-                entry.insert(tile);
+                entry.insert((tile, intrinsic_size));
                 self.last_used
                     .insert((tile.texture_id, tile.tile_id), self.last_marked_draw);
-                Ok(Some(tile))
+                Ok(Some((tile, intrinsic_size)))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
+        if let Some((tile, _)) = self.tiles_by_key.remove(key) {
             // A glyph run may still hold this tile, and its region can now go to another glyph.
             if matches!(key, AtlasKey::Glyph(_)) {
                 self.generation = next_atlas_generation();
@@ -2364,7 +2371,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn evict_unused(&mut self, oldest_kept: u64) -> usize {
         let before = self.tiles_by_key.len();
         self.remove_tiles(|key, last_used| {
-            !matches!(key, AtlasKey::Image(_)) && last_used < oldest_kept
+            !matches!(key, AtlasKey::Image(_) | AtlasKey::SvgImage(..)) && last_used < oldest_kept
         });
         let left = self.tiles_by_key.len();
         trim_buffer(&mut self.tiles_by_key, left);
@@ -2378,7 +2385,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         let last_used = &mut self.last_used;
         let before = self.tiles_by_key.len();
         let mut removed_glyph = false;
-        self.tiles_by_key.retain(|key, tile| {
+        self.tiles_by_key.retain(|key, (tile, _)| {
             let id = (tile.texture_id, tile.tile_id);
             if predicate(key, last_used.get(&id).copied().unwrap_or_default()) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
@@ -2478,6 +2485,14 @@ impl PlatformAtlas for HeadlessAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         self.state.lock().get_or_insert_with(key, build)
+    }
+
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<SvgAtlasTile>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {

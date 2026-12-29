@@ -334,12 +334,24 @@ impl WgpuAtlas {
 }
 
 impl PlatformAtlas for WgpuAtlas {
+    fn max_texture_dimension(&self) -> DevicePixels {
+        DevicePixels(self.state.lock().backend.max_texture_size as i32)
+    }
+
     fn get_or_insert_with<'a>(
         &self,
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
         self.state.lock().get_or_insert_with(key, build)
+    }
+
+    fn get_or_insert_svg_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> Result<Option<gpui::SvgAtlasRaster<'a>>>,
+    ) -> Result<Option<gpui::SvgAtlasTile>> {
+        self.state.lock().get_or_insert_svg_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
