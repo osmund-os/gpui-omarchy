@@ -1,18 +1,17 @@
 use crate::{
-    AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
-    Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, ScaledPixels, Size,
-    Style, StyleRefinement, Styled, TextRenderingMode, TextStyle, WeakEntity, WindowAppearance,
-    window::ReplayOffset,
+    AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity,
+    EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render,
+    RenderOnce, Style, StyleRefinement, Styled, WeakEntity,
+    window::replay::{CachedPrepaint, paint_cached, prepaint_cached},
 };
+#[cfg(test)]
+use crate::{ContentMask, window::replay::CachedSubtree};
 use crate::{Empty, Window};
 use anyhow::Result;
-use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
 use std::{
     any::{TypeId, type_name},
     fmt,
-    ops::Range,
 };
 
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
@@ -316,96 +315,6 @@ impl<V: View> ViewElement<V> {
     }
 }
 
-struct CachedSubtree<S> {
-    stamp: S,
-    // Both ranges belong to the frame that completed paint.
-    frame_id: u64,
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
-    cache_key: SubtreeCacheKey,
-    offset: ReplayOffset,
-    coverage: Bounds<ScaledPixels>,
-    /// The entities the view accessed while it was last drawn, in any phase,
-    /// restored when its prepaint is reused so the window stays subscribed.
-    accessed_entities: FxHashSet<EntityId>,
-}
-
-struct SubtreeCacheKey {
-    bounds: Bounds<Pixels>,
-    raw_origin: crate::Point<ScaledPixels>,
-    content_mask: ContentMask<Pixels>,
-    text_style: TextStyle,
-    opacity: f32,
-    appearance: WindowAppearance,
-    scale: f32,
-    rem_size: Pixels,
-    font_generation: usize,
-    text_rendering_mode: TextRenderingMode,
-    viewport: Size<Pixels>,
-    mirror_enabled: bool,
-    a11y_active: bool,
-    #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-    a11y_inspected: bool,
-    unmirrored_region_delta: Option<Pixels>,
-}
-
-impl SubtreeCacheKey {
-    fn new(bounds: Bounds<Pixels>, window: &Window, cx: &App) -> Self {
-        Self {
-            bounds,
-            raw_origin: window.raw_cache_origin(),
-            content_mask: window.content_mask(),
-            text_style: window.text_style(),
-            opacity: window.element_opacity(),
-            appearance: window.appearance(),
-            scale: window.scale_factor(),
-            rem_size: window.rem_size(),
-            font_generation: window.text_system().font_generation(),
-            text_rendering_mode: cx.text_rendering_mode(),
-            viewport: window.viewport_size(),
-            mirror_enabled: window.layout_mirrored(),
-            a11y_active: window.is_a11y_active(),
-            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-            a11y_inspected: window.a11y.is_inspected(),
-            unmirrored_region_delta: None,
-        }
-    }
-
-    fn offset_from(&self, old: &Self) -> Option<ReplayOffset> {
-        if self.bounds.size != old.bounds.size
-            || self.content_mask != old.content_mask
-            || self.text_style != old.text_style
-            || self.opacity.to_bits() != old.opacity.to_bits()
-            || self.appearance != old.appearance
-            || self.scale != old.scale
-            || self.rem_size != old.rem_size
-            || self.font_generation != old.font_generation
-            || self.text_rendering_mode != old.text_rendering_mode
-            || self.viewport != old.viewport
-            || self.mirror_enabled != old.mirror_enabled
-            || self.a11y_active != old.a11y_active
-        {
-            return None;
-        }
-        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-        if self.a11y_inspected != old.a11y_inspected {
-            return None;
-        }
-        let delta = self.bounds.origin - old.bounds.origin;
-        // An outer unmirrored unit is installed at paint time. Its translation
-        // cannot be predicted during prepaint.
-        if self.bounds.origin != old.bounds.origin && old.unmirrored_region_delta.is_some() {
-            return None;
-        }
-        ReplayOffset::new(
-            delta,
-            self.raw_origin - old.raw_origin,
-            self.mirror_enabled,
-            self.scale,
-        )
-    }
-}
-
 #[cfg(not(gpui_hot_reload))]
 #[inline]
 fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -426,7 +335,7 @@ fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElemen
 
 impl<V: View> Element for ViewElement<V> {
     type RequestLayoutState = Option<AnyElement>;
-    type PrepaintState = Option<AnyElement>;
+    type PrepaintState = CachedPrepaint<()>;
 
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
@@ -486,7 +395,7 @@ impl<V: View> Element for ViewElement<V> {
         element: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<AnyElement> {
+    ) -> Self::PrepaintState {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
             #[cfg(feature = "profiler")]
@@ -543,7 +452,7 @@ impl<V: View> Element for ViewElement<V> {
             );
         } else {
             // Stateless path: just paint the element.
-            paint_component(std::any::type_name::<V>(), element, window, cx);
+            paint_component(std::any::type_name::<V>(), &mut element.element, window, cx);
         }
     }
 }
@@ -601,12 +510,12 @@ fn prepaint_view(
     window: &mut Window,
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
-) -> Option<AnyElement> {
+) -> CachedPrepaint<()> {
     window.set_view_id(entity_id);
     window.with_rendered_view(entity_id, |window| {
         if let Some(mut element) = element.take() {
             element.prepaint(window, cx);
-            return Some(element);
+            return CachedPrepaint::uncached(element);
         }
 
         let invalidated = window.dirty_views.contains(&entity_id);
@@ -628,93 +537,17 @@ fn request_cache_layout(style: &StyleRefinement, window: &mut Window, cx: &mut A
     window.request_layout(root_style, None, cx)
 }
 
-fn prepaint_cached<S: PartialEq + 'static>(
-    id: &GlobalElementId,
-    bounds: Bounds<Pixels>,
-    stamp: S,
-    invalidated: bool,
-    window: &mut Window,
-    cx: &mut App,
-    render: impl FnOnce(&mut Window, &mut App) -> AnyElement,
-) -> Option<AnyElement> {
-    window.with_element_state::<CachedSubtree<S>, _>(id, |state, window| {
-        let mut cache_key = SubtreeCacheKey::new(bounds, window, cx);
-        if let Some(mut state) = state
-            && state.frame_id != 0
-            && state.frame_id == window.rendered_frame.frame_id
-            && state.stamp == stamp
-            && !invalidated
-            && !window.refreshing
-            && state
-                .accessed_entities
-                .is_disjoint(&window.directly_notified)
-            && !window
-                .invalidator
-                .any_pending(window.current_view(), &state.accessed_entities)
-            && !window.deferred_draws_are_dirty(&state.prepaint_range)
-            && let Some(offset) = cache_key.offset_from(&state.cache_key)
-            && window.can_shift_replay(
-                &state.prepaint_range,
-                &state.paint_range,
-                offset,
-                state.coverage,
-            )
-        {
-            #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-            {
-                window.next_frame.cache_stats.hits += 1;
-            }
-            let start = window.prepaint_index();
-            window.reuse_prepaint(state.prepaint_range.clone(), offset);
-            cx.entities
-                .extend_accessed(state.accessed_entities.iter().copied());
-            state.prepaint_range = start..window.prepaint_index();
-            state.frame_id = 0;
-            cache_key.unmirrored_region_delta = state.cache_key.unmirrored_region_delta;
-            state.cache_key = cache_key;
-            state.offset = offset;
-            state.coverage = state.coverage + offset.device;
-            return (None, state);
-        }
-
-        #[cfg(any(test, feature = "test-support", feature = "devtools"))]
-        {
-            window.next_frame.cache_stats.misses += 1;
-        }
-        let start = window.prepaint_index();
-        let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
-            let mut element = render(window, cx);
-            element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
-            element.prepaint_at(bounds.origin, window, cx);
-            element
-        });
-        (
-            Some(element),
-            CachedSubtree {
-                stamp,
-                frame_id: 0,
-                accessed_entities,
-                prepaint_range: start..window.prepaint_index(),
-                paint_range: PaintIndex::default()..PaintIndex::default(),
-                cache_key,
-                offset: ReplayOffset::default(),
-                coverage: Bounds::default(),
-            },
-        )
-    })
-}
-
 #[inline(never)]
 fn prepaint_component(
     name: &'static str,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
-) -> Option<AnyElement> {
+) -> CachedPrepaint<()> {
     window.with_id(ElementId::from(name), |window| {
         element.as_mut().unwrap().prepaint(window, cx);
     });
-    Some(element.take().unwrap())
+    CachedPrepaint::uncached(element.take().unwrap())
 }
 
 #[inline(never)]
@@ -722,7 +555,7 @@ fn paint_view(
     entity_id: EntityId,
     cached: bool,
     global_id: Option<&GlobalElementId>,
-    element: &mut Option<AnyElement>,
+    element: &mut CachedPrepaint<()>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -731,48 +564,8 @@ fn paint_view(
         if cached && !caching_disabled {
             paint_cached::<()>(global_id.unwrap(), element, window, cx);
         } else {
-            element.as_mut().unwrap().paint(window, cx);
+            element.element.as_mut().unwrap().paint(window, cx);
         }
-    });
-}
-
-fn paint_cached<S: 'static>(
-    id: &GlobalElementId,
-    element: &mut Option<AnyElement>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.with_element_state::<CachedSubtree<S>, _>(id, |state, window| {
-        let mut state = state.unwrap();
-        let start = window.paint_index();
-        let opacity = window.element_opacity();
-        let region_delta = window.unmirrored_region_delta();
-
-        // Hover and outer unmirrored regions are resolved at paint time. As
-        // with cached views, a late change forces a fresh frame.
-        if let Some(element) = element {
-            let outer = window.next_frame.scene.begin_replay_bounds();
-            window.record_clipped_paint_bounds(state.cache_key.bounds);
-            let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                element.paint(window, cx);
-            });
-            state.coverage = window.next_frame.scene.end_replay_bounds(outer);
-            state.accessed_entities.extend(accessed_entities);
-            state.cache_key.opacity = opacity;
-            state.cache_key.unmirrored_region_delta = region_delta;
-        } else {
-            window.next_frame.scene.record_replay_bounds(state.coverage);
-            window.reuse_paint(state.paint_range.clone(), state.offset, cx);
-        }
-
-        state.paint_range = start..window.paint_index();
-        if state.cache_key.unmirrored_region_delta == region_delta {
-            state.frame_id = window.next_frame.frame_id;
-        }
-        if state.frame_id == 0 || state.cache_key.opacity.to_bits() != opacity.to_bits() {
-            window.request_animation_frame();
-        }
-        ((), state)
     });
 }
 
@@ -829,7 +622,7 @@ where
     E: IntoElement,
 {
     type RequestLayoutState = (EntityId, Option<AnyElement>);
-    type PrepaintState = Option<AnyElement>;
+    type PrepaintState = CachedPrepaint<S>;
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -885,7 +678,7 @@ where
         window.with_rendered_view(view, |window| {
             if let Some(mut element) = element.take() {
                 element.prepaint(window, cx);
-                return Some(element);
+                return CachedPrepaint::uncached(element);
             }
             let build = self.build.take().unwrap();
             prepaint_cached(
@@ -912,7 +705,7 @@ where
     ) {
         window.with_rendered_view(*view, |window| {
             if window.is_inspector_picking(cx) {
-                element.as_mut().unwrap().paint(window, cx);
+                element.element.as_mut().unwrap().paint(window, cx);
             } else {
                 paint_cached::<S>(id.unwrap(), element, window, cx);
             }
@@ -1664,6 +1457,160 @@ mod tests {
         }
     }
 
+    struct NestedA11y {
+        depth: usize,
+        x: Rc<Cell<Pixels>>,
+        inner_x: Rc<Cell<Pixels>>,
+        focus: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for NestedA11y {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let inner_x = self.inner_x.get();
+            let depth = self.depth;
+            let focus = self.focus.clone();
+            let clicks = self.clicks.clone();
+            div().relative().size_full().child(
+                memo("outer", inner_x, move |_, _| {
+                    div()
+                        .id("outer-group")
+                        .role(Role::Group)
+                        .relative()
+                        .size_full()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(inner_x)
+                                .size(px(32.))
+                                .child(nested_a11y_child(depth - 1, focus, clicks)),
+                        )
+                        .into_any_element()
+                })
+                .absolute()
+                .left(self.x.get())
+                .top(px(24.))
+                .size(px(48.)),
+            )
+        }
+    }
+
+    fn nested_a11y_child(
+        depth: usize,
+        focus: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    ) -> impl IntoElement {
+        memo("inner", (), move |_, _| {
+            let node = div().id("node").size_full();
+            if depth == 1 {
+                node.role(Role::Button)
+                    .track_focus(&focus)
+                    .on_a11y_action(Action::Click, move |_, _, _| clicks.set(clicks.get() + 1))
+                    .into_any_element()
+            } else {
+                node.role(Role::Group)
+                    .child(nested_a11y_child(depth - 1, focus, clicks))
+                    .into_any_element()
+            }
+        })
+        .size_full()
+    }
+
+    fn nested_a11y_recording_is_linear(cx: &mut TestAppContext, depth: usize) {
+        let x = Rc::new(Cell::new(px(16.)));
+        let inner_x = Rc::new(Cell::new(px(0.)));
+        let clicks = Rc::new(Cell::new(0));
+        let handle = cx.add_window(|_, cx| NestedA11y {
+            depth,
+            x: x.clone(),
+            inner_x: inner_x.clone(),
+            focus: cx.focus_handle(),
+            clicks: clicks.clone(),
+        });
+        let native = cx.test_window(handle.into());
+        cx.update_window(handle.into(), |root, window, cx| {
+            let focus = root
+                .downcast::<NestedA11y>()
+                .unwrap()
+                .read(cx)
+                .focus
+                .clone();
+            window.simulate_mouse_move(point(px(200.), px(100.)), cx);
+            focus.focus(window, cx);
+            window.a11y.set_active_for_test(true);
+
+            let mut history = |refreshing| {
+                x.set(px(16.));
+                inner_x.set(px(0.));
+                window.refresh();
+                window.draw(cx);
+                assert_eq!(window.frame_records.retained_a11y_counts(), (depth, 1));
+
+                let initial = window.last_a11y_update().unwrap().tree;
+                let button = initial.focus;
+                assert!(
+                    initial
+                        .nodes
+                        .iter()
+                        .any(|(id, node)| *id == button && node.role() == Role::Button)
+                );
+                let initial_bounds = window.a11y.node_bounds[&button];
+                let mut stages = Vec::new();
+                for (outer, inner) in [(16., 8.), (96., 8.)] {
+                    x.set(px(outer));
+                    inner_x.set(px(inner));
+                    if refreshing {
+                        window.refresh();
+                    }
+                    let updates = native.a11y_tree_updates();
+                    window.draw(cx);
+                    if !refreshing {
+                        assert_eq!(
+                            window.frame_cache_stats().hits,
+                            1,
+                            "outer {outer}, inner {inner}"
+                        );
+                        assert_eq!(window.frame_cache_stats().misses, usize::from(outer == 16.));
+                    }
+                    assert_eq!(window.frame_records.retained_a11y_counts(), (depth, 1));
+                    assert_eq!(native.a11y_tree_updates(), updates + 1);
+                    let delta = native.last_a11y_tree_update().unwrap();
+                    assert!(delta.tree.is_none());
+                    assert!(!delta.nodes.is_empty());
+                    assert_eq!(delta.focus, button);
+
+                    let tree = window.last_a11y_update().unwrap().tree.clone();
+                    assert_eq!(tree.focus, button);
+                    let bounds = window.a11y.node_bounds[&button];
+                    assert_eq!(
+                        bounds,
+                        initial_bounds + point(px(outer + inner - 16.), px(0.))
+                    );
+                    let previous_clicks = clicks.get();
+                    click_button(button, window, cx);
+                    assert_eq!(clicks.get(), previous_clicks + 1);
+                    stages.push((tree.nodes, bounds, delta.nodes, delta.focus));
+                }
+                let updates = native.a11y_tree_updates();
+                window.draw(cx);
+                assert_eq!(native.a11y_tree_updates(), updates);
+                stages
+            };
+            assert_eq!(history(false), history(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn nested_a11y_recording_is_linear_at_32(cx: &mut TestAppContext) {
+        nested_a11y_recording_is_linear(cx, 32);
+    }
+
+    #[gpui::test]
+    fn nested_a11y_recording_is_linear_at_64(cx: &mut TestAppContext) {
+        nested_a11y_recording_is_linear(cx, 64);
+    }
+
     struct MemoRoot {
         builds: Rc<Cell<usize>>,
         action: Rc<Cell<u32>>,
@@ -1770,13 +1717,9 @@ mod tests {
             visible.set(false);
             window.draw(cx);
             for frame in [&window.rendered_frame, &window.next_frame] {
-                assert!(
-                    !frame
-                        .element_states
-                        .keys()
-                        .any(|(_, ty)| *ty == TypeId::of::<CachedSubtree<u32>>()
-                            || *ty == TypeId::of::<Entity<MemoNotifier>>())
-                );
+                assert!(!frame.element_states.keys().any(|(_, ty)| *ty
+                    == TypeId::of::<Option<Box<CachedSubtree<u32>>>>()
+                    || *ty == TypeId::of::<Entity<MemoNotifier>>()));
             }
             assert!(hitboxes(window, b).is_empty());
             action.set(u32::MAX);
