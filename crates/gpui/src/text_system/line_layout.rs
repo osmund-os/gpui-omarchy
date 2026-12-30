@@ -1,6 +1,6 @@
 use crate::{
-    FontId, GlyphId, Pixels, PlatformTextSystem, Point, PrecisePixels, SharedString, Size, point,
-    px,
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, PrecisePixels, SharedString, Size,
+    TextAlign, point, px,
 };
 use gpui_util::collections::FxHashMap;
 
@@ -18,7 +18,7 @@ use std::{
 };
 
 use super::line_wrapper::{break_at, line_breaks};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::{BidiClass, BidiInfo, Level};
 use unicode_linebreak::BreakOpportunity;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -281,15 +281,77 @@ pub(super) struct VisualGlyph<'a> {
     end_x: Pixels,
 }
 
+#[inline]
+fn nearest_cluster_index<'a>(
+    mut glyphs: impl Iterator<Item = &'a ShapedGlyph>,
+    x: Pixels,
+    end: Pixels,
+    end_index: usize,
+) -> Option<usize> {
+    let mut previous = glyphs.next()?;
+    if x <= previous.position.x {
+        return Some(previous.index);
+    }
+    for glyph in glyphs {
+        if glyph.index == previous.index {
+            continue;
+        }
+        if glyph.position.x >= x {
+            return Some(if glyph.position.x - x < x - previous.position.x {
+                glyph.index
+            } else {
+                previous.index
+            });
+        }
+        previous = glyph;
+    }
+    Some(if x - previous.position.x < end - x {
+        previous.index
+    } else {
+        end_index
+    })
+}
+
 impl LineLayout {
+    #[inline]
+    fn index_for_single_row(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        closest: bool,
+    ) -> Result<usize, usize> {
+        if position.y.0 < 0. {
+            return Err(0);
+        }
+        if (line_height.0 > 0. && position.y.0 >= line_height.0) || position.x.0 >= self.width.0 {
+            return Err(self.len);
+        }
+        if position.x.0 < 0. {
+            return Err(0);
+        }
+        if closest {
+            Ok(self.closest_index_for_x(position.x))
+        } else {
+            self.index_for_x(position.x).ok_or(self.len)
+        }
+    }
+
+    /// The distance from the top of a line of the given height to the baseline its glyphs
+    /// are painted on.
+    pub(crate) fn baseline_offset(&self, line_height: Pixels) -> Pixels {
+        let padding_top = (line_height - self.ascent - self.descent) / 2.;
+        padding_top + self.ascent
+    }
+
     /// The index for the character at the given x coordinate
+    #[inline]
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
-        if x >= self.width {
+        if x.0 >= self.width.0 {
             None
         } else {
             for run in self.runs.iter().rev() {
                 for glyph in run.glyphs.iter().rev() {
-                    if glyph.position.x <= x {
+                    if glyph.position.x.0 <= x.0 {
                         return Some(glyph.index);
                     }
                 }
@@ -300,34 +362,19 @@ impl LineLayout {
 
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
+    #[inline]
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
-        let mut glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
-        let Some(mut previous) = glyphs.next() else {
-            return 0;
-        };
-        if x <= previous.position.x {
-            return previous.index;
-        }
-
-        for glyph in glyphs {
-            if glyph.position.x >= x {
-                return if glyph.position.x - x < x - previous.position.x {
-                    glyph.index
-                } else {
-                    previous.index
-                };
-            }
-            previous = glyph;
-        }
-
-        if x - previous.position.x < self.width - x {
-            previous.index
-        } else {
-            self.len
-        }
+        nearest_cluster_index(
+            self.runs.iter().flat_map(|run| &run.glyphs),
+            x,
+            self.width,
+            self.len,
+        )
+        .unwrap_or(0)
     }
 
     /// The x position of the character at the given index
+    #[inline]
     pub fn x_for_index(&self, index: usize) -> Pixels {
         self.glyph_at_or_after(index)
             .map_or(self.width, |(glyph, _)| glyph.position.x)
@@ -338,6 +385,7 @@ impl LineLayout {
         self.glyph_at_or_after(index).map(|(_, font_id)| font_id)
     }
 
+    #[inline]
     fn glyph_at_or_after(&self, index: usize) -> Option<(&ShapedGlyph, FontId)> {
         let mut next_glyph: Option<(&ShapedGlyph, FontId)> = None;
         for run in &self.runs {
@@ -607,15 +655,23 @@ impl LineLayout {
                         && width > wrap_width
                         && (!is_space || last_non_space.is_none_or(|last| last < last_wrap))))
             {
-                let (index, boundary, prefix_width) = candidate
+                let (start, at, prefix_width) = candidate
                     .take()
                     .filter(|_| !mandatory)
                     .unwrap_or((index, boundary, width - advance));
-                last_wrap = index;
+                last_wrap = start;
                 width -= prefix_width;
-                boundaries.push(boundary);
+                boundaries.push(at);
                 if boundaries.len() == max_breaks {
                     break;
+                }
+                if index > last_wrap && width > wrap_width && !is_space {
+                    last_wrap = index;
+                    width = advance;
+                    boundaries.push(boundary);
+                    if boundaries.len() == max_breaks {
+                        break;
+                    }
                 }
             }
         }
@@ -635,7 +691,7 @@ pub struct WrappedLineLayout {
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
 
-    // Rows with bidi text are shaped separately, in logical row order.
+    // Bidi rows are kept in logical row order, with separate shaping after soft breaks.
     pub(super) bidi_rows: Vec<BidiRow>,
 }
 
@@ -644,17 +700,100 @@ pub struct WrappedLineLayout {
 pub(super) struct BidiRow {
     /// The byte index in the line where this row starts.
     pub(super) start: usize,
-    /// The shaped row; glyph indices are relative to `start`.
-    pub(super) layout: LineLayout,
+    /// Reshaped glyphs after a soft break. A single row uses the unwrapped layout.
+    layout: Option<LineLayout>,
     /// Whether the row's paragraph runs right to left.
     rtl: bool,
     /// Caret x for each cluster start and for the row end, by ascending byte index.
     carets: Vec<(usize, Pixels)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BIDI_LEVEL_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn bidi_caret_levels(bidi: &BidiInfo<'_>) -> Vec<Level> {
+    use BidiClass::*;
+
+    if let [paragraph] = bidi.paragraphs.as_slice() {
+        let levels = bidi.reordered_levels(paragraph, paragraph.range.clone());
+        #[cfg(test)]
+        BIDI_LEVEL_WORK.set(BIDI_LEVEL_WORK.get() + levels.len());
+        return levels;
+    }
+
+    // reordered_levels clones all levels. Apply rule L1 directly to each paragraph's output slice.
+    let mut levels = Vec::with_capacity(bidi.levels.len());
+    for paragraph in &bidi.paragraphs {
+        let range = paragraph.range.clone();
+        levels.extend_from_slice(&bidi.levels[range.clone()]);
+        let line_levels = &mut levels[range.clone()];
+        let classes = &bidi.original_classes[range.clone()];
+        let base = paragraph.level;
+        let mut previous = base;
+        let mut pending = None;
+        #[cfg(test)]
+        BIDI_LEVEL_WORK.set(BIDI_LEVEL_WORK.get() + 2 * range.len());
+
+        for (index, ch) in bidi.text[range].char_indices() {
+            match classes[index] {
+                B | S => {
+                    let start = pending.take().unwrap_or(index);
+                    fill_bidi_levels(&mut line_levels[start..index + ch.len_utf8()], base);
+                }
+                WS | FSI | LRI | RLI | PDI => {
+                    pending.get_or_insert(index);
+                }
+                RLE | LRE | RLO | LRO | PDF | BN => {
+                    pending.get_or_insert(index);
+                    // Retained formatting bytes follow the previous level until L1 resets them.
+                    fill_bidi_levels(&mut line_levels[index..index + ch.len_utf8()], previous);
+                }
+                _ => pending = None,
+            }
+            previous = line_levels[index];
+        }
+        if let Some(start) = pending {
+            fill_bidi_levels(&mut line_levels[start..], base);
+        }
+    }
+    levels
+}
+
+fn fill_bidi_levels(levels: &mut [Level], level: Level) {
+    #[cfg(test)]
+    BIDI_LEVEL_WORK.set(BIDI_LEVEL_WORK.get() + levels.len());
+    levels.fill(level);
+}
+
 impl BidiRow {
     /// `levels` holds the resolved bidi level of each byte of the row.
-    fn new(start: usize, layout: LineLayout, rtl: bool, levels: &[Level]) -> Self {
+    pub(super) fn new(start: usize, layout: LineLayout, rtl: bool, levels: &[Level]) -> Self {
+        let carets = Self::carets(&layout, levels);
+        Self {
+            start,
+            layout: Some(layout),
+            rtl,
+            carets,
+        }
+    }
+
+    fn unwrapped(layout: &LineLayout, bidi: &BidiInfo<'_>) -> Self {
+        let mut carets = Self::carets(layout, &bidi_caret_levels(bidi));
+        // A glyph can overhang the advance, but an edge caret stays on it.
+        for (_, x) in &mut carets {
+            *x = (*x).max(Pixels::ZERO).min(layout.width);
+        }
+        Self {
+            start: 0,
+            layout: None,
+            rtl: bidi.paragraphs[0].level.is_rtl(),
+            carets,
+        }
+    }
+
+    fn carets(layout: &LineLayout, levels: &[Level]) -> Vec<(usize, Pixels)> {
         let glyphs: Vec<_> = layout.runs.iter().flat_map(|run| &run.glyphs).collect();
         let mut clusters: Vec<(usize, Pixels, Pixels)> = glyphs
             .iter()
@@ -688,12 +827,7 @@ impl BidiRow {
         );
         carets.retain(|&(index, _)| index < layout.len);
         carets.push((layout.len, end));
-        Self {
-            start,
-            layout,
-            rtl,
-            carets,
-        }
+        carets
     }
 
     fn x_for_index(&self, local: usize) -> Pixels {
@@ -736,12 +870,66 @@ pub struct WrapBoundary {
 }
 
 impl WrappedLineLayout {
+    /// Iterates rows in paint order, including one row for an empty line.
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = VisualRow<'_>> {
+        (0..self.row_count()).map(|index| {
+            VisualRow::at(
+                &self.unwrapped_layout,
+                &self.wrap_boundaries,
+                &self.bidi_rows,
+                index,
+            )
+        })
+    }
+
+    /// The number of visual rows, including the first row.
+    pub fn row_count(&self) -> usize {
+        self.wrap_boundaries.len() + 1
+    }
+
+    /// The greatest visual advance, including any overflow.
+    pub fn content_width(&self) -> Pixels {
+        self.rows()
+            .map(VisualRow::width)
+            .fold(Pixels::ZERO, Pixels::max)
+    }
+
+    /// Source offsets at the start of each continued row.
+    pub fn soft_wrap_indices(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        (1..self.row_count()).map(|index| {
+            self.bidi_rows.get(index).map_or_else(
+                || {
+                    self.glyph_at_boundary(&self.wrap_boundaries[index - 1])
+                        .index
+                },
+                |row| row.start,
+            )
+        })
+    }
+
+    /// Places the rows for coordinate queries in the local alignment container.
+    pub fn placed(
+        &self,
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> PlacedLine<'_> {
+        PlacedLine::new(
+            &self.unwrapped_layout,
+            &self.wrap_boundaries,
+            &self.bidi_rows,
+            line_height,
+            align,
+            available_width,
+        )
+    }
+
     /// The length of the underlying text, in utf8 bytes.
     pub fn len(&self) -> usize {
         self.unwrapped_layout.len
     }
 
-    /// The width of this line, in pixels, whether or not it was wrapped.
+    /// The constrained width. Use content_width for the widest row, including overflow.
     pub fn width(&self) -> Pixels {
         self.wrap_width
             .unwrap_or(Pixels::MAX)
@@ -753,7 +941,7 @@ impl WrappedLineLayout {
     pub fn size(&self, line_height: Pixels) -> Size<Pixels> {
         Size {
             width: self.width(),
-            height: line_height * (self.wrap_boundaries.len() + 1),
+            height: line_height * self.row_count(),
         }
     }
 
@@ -785,138 +973,441 @@ impl WrappedLineLayout {
     /// The index corresponding to a given position in this layout for the given line height.
     ///
     /// See also [`Self::closest_index_for_position`].
+    #[inline]
     pub fn index_for_position(
         &self,
         position: Point<Pixels>,
         line_height: Pixels,
     ) -> Result<usize, usize> {
-        self._index_for_position(position, line_height, false)
+        if self.wrap_boundaries.is_empty() && self.bidi_rows.is_empty() {
+            return self
+                .unwrapped_layout
+                .index_for_single_row(position, line_height, false);
+        }
+        self.placed(line_height, TextAlign::Left, self.width())
+            .index_for_position(position)
     }
 
-    /// The closest index to a given position in this layout for the given line height.
-    ///
-    /// Closest means the character boundary closest to the given position.
-    ///
-    /// See also [`LineLayout::closest_index_for_x`].
+    /// The closest caret to a given position in this layout.
+    #[inline]
     pub fn closest_index_for_position(
         &self,
         position: Point<Pixels>,
         line_height: Pixels,
     ) -> Result<usize, usize> {
-        self._index_for_position(position, line_height, true)
+        if self.wrap_boundaries.is_empty() && self.bidi_rows.is_empty() {
+            return self
+                .unwrapped_layout
+                .index_for_single_row(position, line_height, true);
+        }
+        self.placed(line_height, TextAlign::Left, self.width())
+            .closest_index_for_position(position)
     }
 
-    fn _index_for_position(
-        &self,
-        position: Point<Pixels>,
-        line_height: Pixels,
-        closest: bool,
-    ) -> Result<usize, usize> {
-        let wrapped_line_ix = (position.y / line_height) as usize;
-
-        if !self.bidi_rows.is_empty() {
-            let Some(row) = self.bidi_rows.get(wrapped_line_ix) else {
-                return Err(0);
-            };
-            // As on wrapped lines without bidi text, a row start index draws on the row before.
-            if position.x < Pixels::ZERO {
-                return Err(row.start + row.edge_index(false));
-            }
-            if position.x >= row.layout.width {
-                return Err(row.start + row.edge_index(true));
-            }
-            let local_index = if closest {
-                Some(row.closest_index_for_x(position.x))
-            } else {
-                row.layout.index_for_x(position.x)
-            };
-            return local_index
-                .map(|index| row.start + index)
-                .ok_or(row.start + row.edge_index(true));
-        }
-
-        let wrapped_line_start_index;
-        let wrapped_line_start_x;
-        if wrapped_line_ix > 0 {
-            let Some(line_start_boundary) = self.wrap_boundaries.get(wrapped_line_ix - 1) else {
-                return Err(0);
-            };
-            let glyph = self.glyph_at_boundary(line_start_boundary);
-            wrapped_line_start_index = glyph.index;
-            wrapped_line_start_x = glyph.position.x;
-        } else {
-            wrapped_line_start_index = 0;
-            wrapped_line_start_x = Pixels::ZERO;
-        };
-
-        let wrapped_line_end_index;
-        let wrapped_line_end_x;
-        if wrapped_line_ix < self.wrap_boundaries.len() {
-            let glyph = self.glyph_at_boundary(&self.wrap_boundaries[wrapped_line_ix]);
-            wrapped_line_end_index = glyph.index;
-            wrapped_line_end_x = glyph.position.x;
-        } else {
-            wrapped_line_end_index = self.unwrapped_layout.len;
-            wrapped_line_end_x = self.unwrapped_layout.width;
-        };
-
-        let mut position_in_unwrapped_line = position;
-        position_in_unwrapped_line.x += wrapped_line_start_x;
-        if position_in_unwrapped_line.x < wrapped_line_start_x {
-            Err(wrapped_line_start_index)
-        } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
-            Err(wrapped_line_end_index)
-        } else {
-            if closest {
-                Ok(self
-                    .unwrapped_layout
-                    .closest_index_for_x(position_in_unwrapped_line.x))
-            } else {
-                // The shaper can place a trailing zero-width wrap boundary glyph slightly past
-                // the line's width, so the row can extend past where `index_for_x` has glyphs.
-                self.unwrapped_layout
-                    .index_for_x(position_in_unwrapped_line.x)
-                    .ok_or(wrapped_line_end_index)
-            }
-        }
-    }
-
-    /// Returns the pixel position for the given byte index.
+    /// The pixel position of a byte index, preferring the row before a soft wrap.
+    #[inline]
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
-        if !self.bidi_rows.is_empty() {
-            // A wrap boundary index belongs to the end of the row before it, as below.
-            let row_ix = self
-                .bidi_rows
-                .partition_point(|row| row.start < index)
-                .saturating_sub(1);
-            let row = &self.bidi_rows[row_ix];
-            let local = index - row.start;
-            if local > row.layout.len {
-                return None;
-            }
-            return Some(point(row.x_for_index(local), line_height * row_ix));
+        if self.wrap_boundaries.is_empty() && self.bidi_rows.is_empty() {
+            return (index <= self.unwrapped_layout.len)
+                .then(|| point(self.unwrapped_layout.x_for_index(index), Pixels::ZERO));
         }
-
-        let mut line_start_x = Pixels::ZERO;
-        let line_ends = self
-            .wrap_boundaries
-            .iter()
-            .map(|boundary| self.glyph_at_boundary(boundary))
-            .map(|glyph| (glyph.index, glyph.position.x))
-            .chain([(self.len(), self.unwrapped_layout.width)]);
-        for (ix, (line_end_ix, line_end_x)) in line_ends.enumerate() {
-            if index <= line_end_ix {
-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
-                return Some(point(x, line_height * ix));
+        if self.bidi_rows.is_empty() && self.wrap_boundaries.len() <= 16 {
+            let mut start_x = Pixels::ZERO;
+            for (row, boundary) in self.wrap_boundaries.iter().enumerate() {
+                let glyph = self.glyph_at_boundary(boundary);
+                if index <= glyph.index {
+                    let x = if index == glyph.index {
+                        glyph.position.x
+                    } else {
+                        self.unwrapped_layout.x_for_index(index)
+                    };
+                    return Some(point(x - start_x, line_height * row));
+                }
+                start_x = glyph.position.x;
             }
-            line_start_x = line_end_x;
+            if index <= self.unwrapped_layout.len {
+                return Some(point(
+                    self.unwrapped_layout.x_for_index(index) - start_x,
+                    line_height * self.wrap_boundaries.len(),
+                ));
+            }
+            return None;
         }
-
-        None
+        self.placed(line_height, TextAlign::Left, self.width())
+            .position_for_index(index, WrapAffinity::Upstream)
     }
 
     fn glyph_at_boundary(&self, boundary: &WrapBoundary) -> &ShapedGlyph {
         &self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+    }
+}
+
+/// The side of a soft wrap on which to place a caret.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WrapAffinity {
+    /// Use the end of the preceding row.
+    #[default]
+    Upstream,
+    /// Use the beginning of the following row.
+    Downstream,
+}
+
+/// One visual row borrowing its glyphs from a shaped line.
+#[derive(Clone, Copy, Debug)]
+pub struct VisualRow<'a> {
+    pub(super) layout: &'a LineLayout,
+    start: Option<WrapBoundary>,
+    end: Option<WrapBoundary>,
+    bidi: Option<&'a BidiRow>,
+}
+
+impl<'a> VisualRow<'a> {
+    fn at(
+        layout: &'a LineLayout,
+        boundaries: &[WrapBoundary],
+        bidi_rows: &'a [BidiRow],
+        index: usize,
+    ) -> Self {
+        if let Some(bidi) = bidi_rows.get(index) {
+            Self {
+                layout: bidi.layout.as_ref().unwrap_or(layout),
+                start: None,
+                end: None,
+                bidi: Some(bidi),
+            }
+        } else {
+            Self {
+                layout,
+                start: index.checked_sub(1).map(|previous| boundaries[previous]),
+                end: boundaries.get(index).copied(),
+                bidi: None,
+            }
+        }
+    }
+
+    /// Returns run fragments in paint order, with positions relative to the shaping origin.
+    pub fn runs(self) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph])> {
+        let first = self.start.map_or(0, |start| start.run_ix);
+        let limit = self
+            .end
+            .map_or(self.layout.runs.len(), |end| end.run_ix + 1);
+        (first..limit).filter_map(move |index| {
+            let run = &self.layout.runs[index];
+            let start = self
+                .start
+                .filter(|at| at.run_ix == index)
+                .map_or(0, |at| at.glyph_ix);
+            let end = self
+                .end
+                .filter(|at| at.run_ix == index)
+                .map_or(run.glyphs.len(), |at| at.glyph_ix);
+            (start != end).then(|| (run.font_id, &run.glyphs[start..end]))
+        })
+    }
+
+    fn glyph_at(self, at: WrapBoundary) -> &'a ShapedGlyph {
+        &self.layout.runs[at.run_ix].glyphs[at.glyph_ix]
+    }
+
+    pub(super) fn start_x(self) -> Pixels {
+        self.start
+            .map_or(Pixels::ZERO, |at| self.glyph_at(at).position.x)
+    }
+
+    pub(super) fn shaping_source_offset(self) -> usize {
+        self.bidi.map_or(0, |row| row.start)
+    }
+
+    fn end_x(self) -> Pixels {
+        self.end
+            .map_or(self.layout.width, |at| self.glyph_at(at).position.x)
+    }
+
+    /// The horizontal advance of the row, including hanging spaces.
+    pub fn width(self) -> Pixels {
+        self.end_x() - self.start_x()
+    }
+
+    /// The source byte range covered by the row.
+    pub fn source_range(self) -> Range<usize> {
+        if let Some(bidi) = self.bidi {
+            return bidi.start..bidi.start + self.layout.len;
+        }
+        let start = self.start.map_or(0, |at| self.glyph_at(at).index);
+        let end = self
+            .end
+            .map_or(self.layout.len, |at| self.glyph_at(at).index);
+        start..end
+    }
+
+    fn alignment_span(self, text: &str) -> (Pixels, Pixels) {
+        let start = self.start_x();
+        let end = self.end_x();
+        if text.is_empty() {
+            return (Pixels::ZERO, end - start);
+        }
+        if self.bidi.is_some() {
+            let row_text = &text[self.source_range()];
+            let ink_end = row_text.trim_end_matches(' ').len();
+            if ink_end == 0 || ink_end == row_text.len() {
+                return (Pixels::ZERO, end);
+            }
+            let mut glyphs = self.runs().flat_map(|(_, glyphs)| glyphs).peekable();
+            let mut left = end;
+            let mut right = Pixels::ZERO;
+            while let Some(glyph) = glyphs.next() {
+                if glyph.index < ink_end {
+                    left = left.min(glyph.position.x);
+                    right = right.max(glyphs.peek().map_or(end, |next| next.position.x));
+                }
+            }
+            if right < left {
+                return (Pixels::ZERO, end);
+            }
+            return (left, right - left);
+        }
+        let mut right = end;
+        for glyph in self
+            .runs()
+            .rev()
+            .flat_map(|(_, glyphs)| glyphs.iter().rev())
+        {
+            if text.as_bytes().get(glyph.index) != Some(&b' ') {
+                break;
+            }
+            right = glyph.position.x;
+        }
+        (Pixels::ZERO, right - start)
+    }
+
+    fn edge_index(self, right: bool) -> usize {
+        if let Some(bidi) = self.bidi {
+            bidi.start + bidi.edge_index(right)
+        } else {
+            let range = self.source_range();
+            if right { range.end } else { range.start }
+        }
+    }
+
+    fn x_for_index(self, index: usize) -> Pixels {
+        if let Some(bidi) = self.bidi {
+            bidi.x_for_index(index - bidi.start)
+        } else if self.end.is_some() && index == self.source_range().end {
+            self.width()
+        } else {
+            self.layout.x_for_index(index) - self.start_x()
+        }
+    }
+}
+
+/// A line of visual rows placed in an alignment container.
+#[derive(Clone, Copy, Debug)]
+pub struct PlacedLine<'a> {
+    layout: &'a LineLayout,
+    boundaries: &'a [WrapBoundary],
+    bidi_rows: &'a [BidiRow],
+    text: &'a str,
+    origin: Point<Pixels>,
+    pub(super) line_height: Pixels,
+    align: TextAlign,
+    available_width: Pixels,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlacedRow<'a> {
+    pub(super) row: VisualRow<'a>,
+    pub(super) origin: Point<Pixels>,
+    pub(super) alignment_width: Pixels,
+}
+
+impl<'a> PlacedLine<'a> {
+    pub(super) fn new(
+        layout: &'a LineLayout,
+        boundaries: &'a [WrapBoundary],
+        bidi_rows: &'a [BidiRow],
+        line_height: Pixels,
+        align: TextAlign,
+        available_width: Pixels,
+    ) -> Self {
+        Self {
+            layout,
+            boundaries,
+            bidi_rows,
+            text: "",
+            origin: Point::default(),
+            line_height,
+            align,
+            available_width,
+        }
+    }
+
+    /// Sets the origin of the alignment container.
+    pub fn at(mut self, origin: Point<Pixels>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub(super) fn with_text(mut self, text: &'a str) -> Self {
+        self.text = text;
+        self
+    }
+
+    fn row_at(self, index: usize) -> PlacedRow<'a> {
+        let row = VisualRow::at(self.layout, self.boundaries, self.bidi_rows, index);
+        let (left, width) = row.alignment_span(self.text);
+        let remaining = self.available_width - width;
+        let x = self.origin.x - left
+            + match self.align {
+                TextAlign::Left => Pixels::ZERO,
+                TextAlign::Center => remaining / 2.,
+                TextAlign::Right => remaining,
+            };
+        PlacedRow {
+            row,
+            origin: point(x, self.row_y(index)),
+            alignment_width: if row.bidi.is_some() {
+                row.width()
+            } else {
+                width
+            },
+        }
+    }
+
+    #[inline]
+    fn row_y(self, index: usize) -> Pixels {
+        self.origin.y + self.line_height * index
+    }
+
+    fn source_len(self) -> usize {
+        self.bidi_rows
+            .last()
+            .and_then(|row| row.layout.as_ref().map(|layout| row.start + layout.len))
+            .unwrap_or(self.layout.len)
+    }
+
+    fn row_count(self) -> usize {
+        if self.bidi_rows.is_empty() {
+            self.boundaries.len() + 1
+        } else {
+            self.bidi_rows.len()
+        }
+    }
+
+    pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
+        (0..self.row_count()).map(move |index| self.row_at(index))
+    }
+
+    /// The byte index under a point, or the nearest row edge outside the row.
+    pub fn index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
+        self.hit_test(position, false)
+    }
+
+    /// The closest caret under a point, or the nearest row edge outside the row.
+    pub fn closest_index_for_position(self, position: Point<Pixels>) -> Result<usize, usize> {
+        self.hit_test(position, true)
+    }
+
+    fn hit_test(self, position: Point<Pixels>, closest: bool) -> Result<usize, usize> {
+        if self.boundaries.is_empty()
+            && self.bidi_rows.is_empty()
+            && self.align == TextAlign::Left
+            && self.origin == Point::default()
+        {
+            return self
+                .layout
+                .index_for_single_row(position, self.line_height, closest);
+        }
+        if position.y < self.origin.y {
+            return Err(0);
+        }
+        let row_count = self.row_count();
+        let index = if self.line_height > Pixels::ZERO {
+            if position.y >= self.row_y(row_count) {
+                return Err(self.source_len());
+            }
+            let mut index =
+                (((position.y - self.origin.y) / self.line_height) as usize).min(row_count - 1);
+            if position.y < self.row_y(index) {
+                index = index.saturating_sub(1);
+            } else if position.y >= self.row_y(index + 1) {
+                index += 1;
+            }
+            index
+        } else {
+            0
+        };
+        let placed = self.row_at(index);
+        let row = placed.row;
+        let start = row.start_x();
+        let shape_x = |x| placed.origin.x + (x - start);
+        let end = shape_x(row.end_x().min(row.layout.width));
+        let x = position.x;
+        if x < placed.origin.x {
+            return Err(row.edge_index(false));
+        }
+        if x >= end {
+            return Err(row.edge_index(true));
+        }
+        if closest && let Some(bidi) = row.bidi {
+            return Ok(bidi.start + bidi.closest_index_for_x(x - placed.origin.x));
+        }
+        if closest {
+            let end_index = row.edge_index(true);
+            Ok(nearest_cluster_index(
+                row.runs().flat_map(|(_, glyphs)| glyphs),
+                x - placed.origin.x + start,
+                row.end_x().min(row.layout.width),
+                end_index,
+            )
+            .unwrap_or(end_index))
+        } else {
+            for glyph in row.runs().rev().flat_map(|(_, glyphs)| glyphs.iter().rev()) {
+                if shape_x(glyph.position.x) <= x {
+                    return Ok(row.shaping_source_offset() + glyph.index);
+                }
+            }
+            Ok(row.edge_index(false))
+        }
+    }
+
+    /// The caret position for a source byte, with explicit soft-wrap affinity.
+    #[inline]
+    pub fn position_for_index(self, index: usize, affinity: WrapAffinity) -> Option<Point<Pixels>> {
+        if index > self.source_len() {
+            return None;
+        }
+        if self.boundaries.is_empty() && self.bidi_rows.is_empty() && self.align == TextAlign::Left
+        {
+            return Some(point(
+                self.origin.x + self.layout.x_for_index(index),
+                self.origin.y,
+            ));
+        }
+        let preceding = |start| match affinity {
+            WrapAffinity::Upstream => start < index,
+            WrapAffinity::Downstream => start <= index,
+        };
+        let row = if self.bidi_rows.is_empty() {
+            self.boundaries.partition_point(|at| {
+                preceding(self.layout.runs[at.run_ix].glyphs[at.glyph_ix].index)
+            })
+        } else {
+            self.bidi_rows
+                .partition_point(|row| preceding(row.start))
+                .saturating_sub(1)
+        };
+        if self.align == TextAlign::Left && self.text.is_empty() {
+            let visual = VisualRow::at(self.layout, self.boundaries, self.bidi_rows, row);
+            return Some(point(
+                self.origin.x + visual.x_for_index(index),
+                self.row_y(row),
+            ));
+        }
+        let placed = self.row_at(row);
+        Some(point(
+            placed.origin.x + placed.row.x_for_index(index),
+            placed.origin.y,
+        ))
     }
 }
 
@@ -1126,11 +1617,15 @@ impl LineLayoutCache {
             } else {
                 SmallVec::new()
             };
-            let bidi_rows = if wrap_boundaries.is_empty() || text.is_ascii() {
+            let bidi_rows = if text.is_ascii() {
                 Vec::new()
             } else {
                 let bidi = BidiInfo::new(&text, None);
-                if bidi.has_rtl() {
+                if !bidi.has_rtl() {
+                    Vec::new()
+                } else if wrap_boundaries.is_empty() {
+                    vec![BidiRow::unwrapped(&unwrapped_layout, &bidi)]
+                } else {
                     self.shape_bidi_rows(
                         &text,
                         font_size,
@@ -1139,8 +1634,6 @@ impl LineLayoutCache {
                         &wrap_boundaries,
                         &bidi,
                     )
-                } else {
-                    Vec::new()
                 }
             };
             let layout = Arc::new(WrappedLineLayout {
@@ -1264,13 +1757,12 @@ impl LineLayoutCache {
             shaped.ascent = layout.ascent;
             shaped.descent = layout.descent;
             let row_bidi = BidiInfo::new(row, Some(level));
-            let mut levels = row_bidi.levels.clone();
-            for paragraph in &row_bidi.paragraphs {
-                let range = paragraph.range.clone();
-                levels[range.clone()]
-                    .copy_from_slice(&row_bidi.reordered_levels(paragraph, range.clone())[range]);
-            }
-            rows.push(BidiRow::new(start, shaped, level.is_rtl(), &levels));
+            rows.push(BidiRow::new(
+                start,
+                shaped,
+                level.is_rtl(),
+                &bidi_caret_levels(&row_bidi),
+            ));
             start = end;
         }
         rows
@@ -1474,6 +1966,33 @@ pub(super) mod tests {
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
 
     #[test]
+    fn bidi_caret_levels_adjust_multiple_paragraphs_in_linear_work() {
+        let many = "\u{05d0}\u{001c}".repeat(4096);
+        let mixed = concat!(
+            "\u{05d0}\u{202a}abc \u{202c}\t\u{05d1} \u{200b}\u{2029}",
+            "abc \u{2067}\u{05d0} \u{2069}\u{001c}",
+            "\u{05d0}\u{202d}xyz  \u{202c}\u{200b}",
+        );
+        for text in [many.as_str(), mixed, "\u{05d0}\u{202a}abc \u{202c}\t  ", ""] {
+            let bidi = BidiInfo::new(text, None);
+            let mut expected = bidi.levels.clone();
+            for paragraph in &bidi.paragraphs {
+                let range = paragraph.range.clone();
+                let reordered = bidi.reordered_levels(paragraph, range.clone());
+                expected[range.clone()].copy_from_slice(&reordered[range]);
+            }
+            BIDI_LEVEL_WORK.set(0);
+            assert_eq!(bidi_caret_levels(&bidi), expected);
+            let work = BIDI_LEVEL_WORK.get();
+            assert!(
+                (text.len()..=4 * text.len()).contains(&work),
+                "adjusted {work} byte levels for {} bytes of text",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
     fn layout_buffers_shrink_to_recent_demand_after_a_spike() {
         let system =
             WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
@@ -1516,7 +2035,7 @@ pub(super) mod tests {
         let text = SharedString::from("let value = compute_something(argument_one, argument_two);");
         let runs = [TextRun {
             len: text.len(),
-            font: font(".ZedMono"),
+            font: font("Lilex"),
             ..Default::default()
         }];
 
@@ -1533,7 +2052,7 @@ pub(super) mod tests {
         let shape = |text: &'static str| {
             let runs = [TextRun {
                 len: text.len(),
-                font: font(".ZedMono"),
+                font: font("Lilex"),
                 ..Default::default()
             }];
             text_system
@@ -1667,13 +2186,14 @@ pub(super) mod tests {
 
         assert_eq!(rows.len(), 2);
         for (row, start, len) in [(&rows[0], 0, row_start), (&rows[1], row_start, 3)] {
-            assert_eq!((row.start, row.layout.len), (start, len));
+            let layout = row.layout.as_ref().unwrap();
+            assert_eq!((row.start, layout.len), (start, len));
             assert!(row.rtl);
-            assert_eq!(row.layout.ascent, unwrapped.ascent);
-            assert_eq!(row.layout.descent, unwrapped.descent);
+            assert_eq!(layout.ascent, unwrapped.ascent);
+            assert_eq!(layout.descent, unwrapped.descent);
         }
         // The layout backend sees the RTL mark, but the painted row has only its own bytes.
-        let glyphs = &rows[1].layout.runs[0].glyphs;
+        let glyphs = &rows[1].layout.as_ref().unwrap().runs[0].glyphs;
         assert!(glyphs.is_sorted_by_key(|glyph| glyph.position.x));
         assert!(glyphs[0].position.x > Pixels::ZERO);
         assert_eq!(
@@ -1796,6 +2316,79 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn wrapped_word_splits_again_if_it_still_overflows() {
+        let layout = LineLayout {
+            len: 4,
+            width: px(6.),
+            ..make_layout(vec![
+                glyph_at(0., 0),
+                glyph_at(1., 1),
+                glyph_at(2., 2),
+                glyph_at(3., 3),
+            ])
+        };
+        let boundaries = layout.compute_wrap_boundaries("a aa", px(3.), None);
+        assert_eq!(
+            boundaries.iter().map(|at| at.glyph_ix).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    #[test]
+    fn fractional_row_and_glyph_boundaries_match_paint() {
+        let advance = px(7.1);
+        let len = 12;
+        let layout = Arc::new(LineLayout {
+            len,
+            width: advance * len,
+            ..make_layout(
+                (0..len)
+                    .map(|index| glyph_at((advance * index).0, index))
+                    .collect(),
+            )
+        });
+        let boundaries = (2..len)
+            .step_by(2)
+            .map(|glyph_ix| WrapBoundary {
+                run_ix: 0,
+                glyph_ix,
+            })
+            .collect();
+        let layout = WrappedLineLayout {
+            unwrapped_layout: layout,
+            wrap_boundaries: boundaries,
+            ..Default::default()
+        };
+        let origin = point(px(130.25), px(39.7));
+        for height in (100..=200).map(|tenths| px(tenths as f32 / 10.)) {
+            let placed = layout
+                .placed(height, TextAlign::Center, px(100.))
+                .at(origin);
+            for index in 0..len {
+                let at = placed
+                    .position_for_index(index, WrapAffinity::Downstream)
+                    .unwrap();
+                assert_eq!(
+                    placed.index_for_position(at),
+                    Ok(index),
+                    "{index} {height:?}"
+                );
+                if index % 2 == 1 {
+                    let before = point(px(at.x.0.next_down()), at.y);
+                    assert_eq!(placed.index_for_position(before), Ok(index - 1));
+                }
+            }
+            for row in 1..layout.row_count() {
+                let at = placed
+                    .position_for_index(row * 2, WrapAffinity::Downstream)
+                    .unwrap();
+                let before = point(at.x + px(1.), px(at.y.0.next_down()));
+                assert_eq!(placed.index_for_position(before), Ok(row * 2 - 2));
+            }
+        }
+    }
+
+    #[test]
     fn avoids_a_row_containing_only_the_space_between_words() {
         let layout = make_layout(vec![glyph_at(0., 0), glyph_at(1., 1), glyph_at(2., 2)]);
         let boundaries = layout.compute_wrap_boundaries("a b", px(1.), None);
@@ -1900,6 +2493,41 @@ pub(super) mod tests {
         for (x, index) in [(5., 0), (5.1, 1), (14.9, 1), (15., 2), (20., 2)] {
             assert_eq!(layout.closest_index_for_x(px(x)), index, "x = {x}");
         }
+    }
+
+    fn assert_cluster_caret_after_translation(split_run: bool) {
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(5., 0),
+            glyph_at(10., 3),
+            glyph_at(15., 3),
+        ]);
+        layout.width = px(20.);
+        layout.len = 6;
+        if split_run {
+            let glyphs = std::mem::take(&mut layout.runs[0].glyphs);
+            layout.runs[0].glyphs = glyphs[..1].iter().cloned().collect();
+            layout.runs.push(ShapedRun {
+                font_id: FontId(1),
+                glyphs: glyphs[1..].iter().cloned().collect(),
+            });
+        }
+        let results = [0., 100.].map(|offset| {
+            let placed = PlacedLine::new(&layout, &[], &[], px(18.), TextAlign::Left, px(20.))
+                .at(point(px(offset), Pixels::ZERO));
+            [6., 16.].map(|x| placed.closest_index_for_position(point(px(offset + x), px(1.))))
+        });
+        assert_eq!(results, [[Ok(3), Ok(6)]; 2]);
+    }
+
+    #[test]
+    fn r2_cluster_caret_survives_translation() {
+        assert_cluster_caret_after_translation(false);
+    }
+
+    #[test]
+    fn r2_split_run_cluster_caret_survives_translation() {
+        assert_cluster_caret_after_translation(true);
     }
 
     #[test]

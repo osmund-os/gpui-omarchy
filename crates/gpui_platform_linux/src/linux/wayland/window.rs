@@ -43,13 +43,13 @@ use crate::linux::{
     Globals, Output, PendingActivation, WaylandClientStatePtr, get_window, update_visibility,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, ExternalDragPayload, FileDropEvent,
     FrameRequestSource, FrameSubmission, FrameTerminal, GpuCompletion, GpuSpecs, HeadlessAtlas,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PresentedFrames, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, TrimLevel, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -62,7 +62,7 @@ pub(crate) struct Callbacks {
     input: Option<Box<gpui::TimestampedInputCallback>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
     visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
-    hover_status_change: Option<Box<dyn FnMut(bool)>>,
+    hover_status_change: Option<Box<dyn FnMut(gpui::PointerHoverChange)>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
     display_changed: Option<Box<dyn FnMut()>>,
@@ -298,7 +298,7 @@ impl WaylandSurfaceState {
                 surface.id(),
             );
 
-            let requested_size = layer_shell_protocol_size(params.bounds.size);
+            let requested_size = layer_shell_protocol_size(params.window_bounds.get_bounds().size);
             layer_surface.set_size(requested_size.width, requested_size.height);
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
@@ -337,7 +337,7 @@ impl WaylandSurfaceState {
             let positioner = build_popup_positioner(
                 globals,
                 options,
-                params.bounds.size,
+                params.window_bounds.get_bounds().size,
                 parent.window_geometry(),
             );
 
@@ -383,6 +383,20 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+
+        // Compositors match the window to its application as soon as the toplevel
+        // exists, so the app ID must be set before the slow renderer creation.
+        if let Some(title) = params
+            .titlebar
+            .as_ref()
+            .and_then(|titlebar| titlebar.title.as_ref())
+        {
+            toplevel.set_title(title.to_string());
+        }
+        if let Some(app_id) = params.app_id.as_ref() {
+            toplevel.set_app_id(app_id.clone());
+        }
+
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
@@ -707,10 +721,8 @@ impl WaylandWindowState {
         parent: Option<WaylandWindowStatePtr>,
         output_scale: Option<i32>,
     ) -> Self {
-        let mut bounds = options.bounds;
-        if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
-            bounds.size = layer_shell_drawable_size(bounds.size);
-        }
+        let mut bounds = options.window_bounds.get_bounds();
+        bounds.size = layer_shell_drawable_size(bounds.size);
         let initial_scale = initial_scale(
             output_scale,
             globals.fractional_scale_manager.is_some(),
@@ -735,14 +747,6 @@ impl WaylandWindowState {
         // xdg_surface.configure in parallel with both, with all pre-map window metadata committed
         // atomically in one shot.
         let initial_decorations = if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = &title {
-                xdg_state.toplevel.set_title(title.to_string());
-            }
-
-            if let Some(app_id) = options.app_id.as_ref() {
-                xdg_state.toplevel.set_app_id(app_id.clone());
-            }
-
             if let Some(decoration) = xdg_state.decoration.as_ref() {
                 decoration.set_mode(options.window_decorations.to_xdg());
             }
@@ -1940,7 +1944,10 @@ mod deferred_frame_tests {
 
         // Deliver this Wayland window's frames, input and frame time to the GPUI window.
         window.callbacks.borrow_mut().request_frame = Some(Box::new({
-            let gpui_window = cx.test_window(view.into());
+            let gpui_window = cx
+                .platform()
+                .window(view.into())
+                .expect("open simulated window");
             let platform = platform.clone();
             move |options| {
                 gpui_window.set_frame_time(platform.frame_time());
@@ -1952,7 +1959,10 @@ mod deferred_frame_tests {
             }
         }));
         window.callbacks.borrow_mut().input = Some(Box::new({
-            let mut gpui_window = cx.test_window(view.into());
+            let gpui_window = cx
+                .platform()
+                .window(view.into())
+                .expect("open simulated window");
             move |input, _| {
                 gpui_window.set_frame_time(platform.frame_time());
                 gpui::DispatchEventResult {
@@ -1972,7 +1982,7 @@ mod deferred_frame_tests {
         run_frame(cx.executor().now());
         assert!(one_shot.borrow().is_empty());
 
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("down").unwrap(),
             is_held: false,
@@ -1981,7 +1991,7 @@ mod deferred_frame_tests {
         assert_eq!(one_shot.borrow().last(), Some(&0.0));
         assert_eq!(spring.borrow().last(), Some(&px(0.0)));
 
-        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.advance_clock(Duration::from_millis(16));
         run_frame(cx.executor().now());
         let progress = *one_shot.borrow().last().unwrap();
         let position = *spring.borrow().last().unwrap();
@@ -2301,6 +2311,7 @@ pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
 pub(crate) enum ImeInput {
     Apply(super::ime::ImeBatch),
     InsertText(String),
+    CommitOnPointerPress(String),
     SetMarkedText(String, Option<Range<usize>>),
     UnmarkText,
     DeleteText,
@@ -2473,6 +2484,15 @@ impl WaylandWindowStatePtr {
         Rc::ptr_eq(&self.state, &other.state)
     }
 
+    pub(super) fn weak_state(&self) -> std::rc::Weak<RefCell<WaylandWindowState>> {
+        Rc::downgrade(&self.state)
+    }
+
+    pub(super) fn matches_weak(&self, weak: &std::rc::Weak<RefCell<WaylandWindowState>>) -> bool {
+        weak.upgrade()
+            .is_some_and(|expected| Rc::ptr_eq(&self.state, &expected))
+    }
+
     pub fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);
@@ -2535,6 +2555,7 @@ impl WaylandWindowStatePtr {
             return;
         };
         request_frame_callback(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             force_render,
             require_presentation,
             signal_at: signal_at.and_then(|at| PlatformFrameSignal::capture(|| at)),
@@ -3246,6 +3267,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
+        let size = size.map(layer_shell_drawable_size);
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
             let state = &mut *state;
@@ -3345,7 +3367,9 @@ impl WaylandWindowStatePtr {
     ) -> gpui::DispatchEventResult {
         self.restart_failed_present(RetryWake::Demand);
         let mut result = gpui::DispatchEventResult::default();
-        if self.is_blocked() {
+        // `FileDropEvent::Ended` is outbound drag lifecycle cleanup, not user interaction;
+        // dropping it while a modal child blocks the source window would leak GPUI's platform drag.
+        if self.is_blocked() && !matches!(input, PlatformInput::FileDrop(FileDropEvent::Ended)) {
             return result;
         }
         let callback = self.callbacks.borrow_mut().input.take();
@@ -3380,6 +3404,9 @@ impl WaylandWindowStatePtr {
                 client.cancel_touch_for_surface(&surface);
             }
         }
+        if self.state.borrow().active == focus {
+            return;
+        }
         self.state.borrow_mut().active = focus;
         self.retry_failed_present_now();
         let callback = self.callbacks.borrow_mut().active_status_change.take();
@@ -3392,10 +3419,10 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn set_hovered(&self, focus: bool) {
+    pub fn set_hovered(&self, change: gpui::PointerHoverChange) {
         let callback = self.callbacks.borrow_mut().hover_status_change.take();
         if let Some(mut fun) = callback {
-            fun(focus);
+            fun(change);
             self.callbacks.borrow_mut().hover_status_change = Some(fun);
         }
     }
@@ -3495,6 +3522,12 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    gpui::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }
@@ -3830,7 +3863,13 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().visibility_change = Some(callback);
     }
 
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+    fn on_hover_status_change(&self, mut callback: Box<dyn FnMut(bool)>) {
+        self.on_pointer_hover_change(Box::new(move |change| {
+            callback(matches!(change, gpui::PointerHoverChange::Entered(_)));
+        }));
+    }
+
+    fn on_pointer_hover_change(&self, callback: Box<dyn FnMut(gpui::PointerHoverChange)>) {
         self.0.callbacks.borrow_mut().hover_status_change = Some(callback);
     }
 
@@ -3852,9 +3891,6 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.0.callbacks.borrow_mut().close = Some(callback);
-    }
-
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {

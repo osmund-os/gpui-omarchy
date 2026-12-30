@@ -1,3 +1,4 @@
+use crate::NativeViewId;
 use crate::{Action, KeyBinding, KeyDownEvent, PlatformInput};
 use crate::{
     AnyWindowHandle, App, Bounds, Element, ElementId, FocusHandle, FocusId, Focusable,
@@ -14,18 +15,6 @@ use std::{
     ptr::NonNull,
     rc::{Rc, Weak},
 };
-
-/// Identifies a [`NativeView`] within its window.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NativeViewId(u64);
-
-#[cfg(any(test, feature = "test-support"))]
-impl NativeViewId {
-    /// Makes an ID for a test that needs one without a window to attach a view to.
-    pub fn for_test(id: u64) -> Self {
-        Self(id)
-    }
-}
 
 /// A view owned by the platform's UI toolkit, shown inside a GPUI window.
 ///
@@ -108,11 +97,11 @@ impl NativeView {
     /// views, so the caller must leave those alone and must not move the view to
     /// another superview.
     pub unsafe fn new(view: NonNull<c_void>, window: &mut Window, cx: &mut App) -> Result<Self> {
-        let id = NativeViewId(window.next_native_view_id);
+        let id = window.next_native_view_id;
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
-        window.next_native_view_id += 1;
+        window.next_native_view_id = id.next();
         let state = Rc::new(NativeViewState {
             id,
             window: window.handle,
@@ -278,7 +267,7 @@ impl Element for NativeViewElement {
             }
             window.present_primitive(&mut primitive);
         }
-        window.next_frame.scene.insert_primitive(primitive);
+        window.insert_recorded_primitive(primitive);
     }
 }
 
@@ -425,7 +414,7 @@ mod tests {
     #[gpui::test]
     fn focusing_a_native_view_gives_it_keyboard_input(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
 
         let id = window
             .update(cx, |view, window, cx| {
@@ -452,7 +441,7 @@ mod tests {
     #[gpui::test]
     fn platform_focus_of_a_native_view_focuses_its_handle(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let id = window
             .update(cx, |view, window, cx| {
                 window.focus(&view.other_focus, cx);
@@ -481,7 +470,7 @@ mod tests {
             ]);
         });
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         window
             .update(cx, |view, window, cx| {
                 view.native_view.reserve_action::<Reserved>();
@@ -551,7 +540,7 @@ mod tests {
     #[gpui::test]
     fn mouse_reaches_a_native_view_only_where_nothing_blocks_it(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let id = window
             .update(cx, |view, _, _| view.native_view.0.id)
             .unwrap();
@@ -598,14 +587,14 @@ mod tests {
     #[gpui::test]
     fn changing_the_background_repaints_the_native_view(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |view, _, cx| {
                 view.native_view.set_background(rgb(0x00ff00), cx);
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |_, window, _| {
@@ -650,7 +639,7 @@ mod tests {
         let id = window
             .update(cx, |view, _, _| view.native_view.0.id)
             .unwrap();
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let painted_first = point(px(75.), px(75.));
         let painted_again = point(px(250.), px(50.));
         assert_eq!(
@@ -689,7 +678,7 @@ mod tests {
     #[gpui::test]
     fn native_view_stays_attached_until_its_last_handle_is_dropped(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        let platform_window = cx.test_window(window.into());
+        let platform_window = cx.platform().expect_window(window.into());
         let other_handle = window
             .update(cx, |view, _, _| view.native_view.clone())
             .unwrap();
@@ -741,7 +730,7 @@ mod tests {
         window
             .update(cx, |view, window, cx| window.focus(&view.other_focus, cx))
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // The view that holds the composition moves focus from inside its own
         // update, so the composition can only be ended once that is over.

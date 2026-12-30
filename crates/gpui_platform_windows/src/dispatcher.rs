@@ -148,18 +148,26 @@ impl PlatformDispatcher for WindowsDispatcher {
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            // SAFETY: always safe to call
-            let thread_handle = unsafe { GetCurrentThread() };
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: gpui::ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        std::thread::Builder::new().name(name).spawn(move || {
+            if matches!(priority, gpui::ThreadPriority::High) {
+                // SAFETY: always safe to call
+                let thread_handle = unsafe { GetCurrentThread() };
 
-            // SAFETY: thread_handle is a valid handle to the current thread
-            unsafe { SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL) }
-                .context("thread priority")
-                .log_err();
+                // SAFETY: thread_handle is a valid handle to the current thread
+                unsafe { SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL) }
+                    .context("thread priority")
+                    .log_err();
+            }
 
-            f();
-        });
+            body();
+        })?;
+        Ok(())
     }
 
     fn increase_timer_resolution(&self) -> TimerResolutionGuard {

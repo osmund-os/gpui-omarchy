@@ -100,11 +100,13 @@
 //!
 //! [`NodeId`]: accesskit::NodeId
 
-use crate::*;
-
 pub(crate) mod debug;
 
-use crate::{App, Bounds, FocusId, Pixels, Point, ScaledPixels, SharedString, Window};
+use super::frame_records::FrameRecordId;
+
+use crate::{
+    App, Bounds, EntityId, FocusId, IsZero, Pixels, Point, ScaledPixels, SharedString, Window,
+};
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -126,10 +128,16 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 pub(crate) type A11yActionListener =
     Rc<RefCell<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>>;
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct PrepaintIndex {
+#[derive(Clone, Copy)]
+pub(super) struct PrepaintIndex {
+    pub(super) parent: NodeId,
     nodes: usize,
     focus: usize,
+}
+
+pub(super) struct PrepaintSpan {
+    pub(super) range: Range<PrepaintIndex>,
+    pub(super) delta: Point<ScaledPixels>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,16 +146,67 @@ enum FocusRecord {
     Focus(NodeId),
     ActiveDescendant(NodeId, NodeId),
     ReadChildrenFirst {
+        parent: NodeId,
         before: NodeId,
         first: NodeId,
         count: usize,
     },
 }
 
-#[derive(Clone, Copy)]
-enum PaintRecord {
+struct RecordedNode {
+    id: NodeId,
+    node: accesskit::Node,
+    parent: NodeId,
+    #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
+    info: Option<debug::NodeDebugInfo>,
+}
+
+#[derive(Clone)]
+pub(super) enum RecordedPaint {
     Bounds(NodeId, Bounds<Pixels>),
-    Action(NodeId, usize),
+    MirrorRect(NodeId, accesskit::Rect),
+    Action(NodeId, Action, A11yActionListener),
+}
+
+impl RecordedPaint {
+    pub(super) fn shift(&mut self, delta: Point<Pixels>, device: Point<ScaledPixels>) {
+        match self {
+            Self::Bounds(_, bounds) => *bounds = *bounds + delta,
+            Self::MirrorRect(_, rect) => {
+                *rect = *rect + accesskit::Vec2::new(f64::from(device.x.0), f64::from(device.y.0));
+            }
+            Self::Action(..) => {}
+        }
+    }
+}
+
+pub(super) struct A11ySection {
+    nodes: Vec<RecordedNode>,
+    focus: Vec<FocusRecord>,
+}
+
+impl A11ySection {
+    pub(super) fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.focus.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
+pub(super) struct A11yChild {
+    pub(super) before: A11ySection,
+    pub(super) record: FrameRecordId,
+    pub(super) parent: NodeId,
+    pub(super) delta: Point<ScaledPixels>,
+}
+
+pub(super) struct A11yRecording {
+    pub(super) parent: NodeId,
+    pub(super) children: Vec<A11yChild>,
+    pub(super) tail: A11ySection,
 }
 
 type ActionListeners = FxHashMap<NodeId, Vec<Option<(Action, A11yActionListener)>>>;
@@ -188,16 +247,12 @@ pub(crate) struct A11y {
     /// Painted bounds recorded in [`Drawable::paint`] for built-in [`Action::Click`] dispatch.
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     action_listeners: ActionListeners,
-    previous_actions: ActionListeners,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
     previous_indices: FxHashMap<NodeId, usize>,
-    previous_parents: FxHashMap<NodeId, NodeId>,
-    previous_focus: Vec<FocusRecord>,
     focus_records: Vec<FocusRecord>,
-    previous_paint: Vec<PaintRecord>,
-    paint_records: Vec<PaintRecord>,
+    mirror_rects: FxHashMap<NodeId, accesskit::Rect>,
     sent_to_adapter: bool,
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
@@ -229,14 +284,10 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
-            previous_actions: FxHashMap::default(),
             window_title,
             previous_indices: FxHashMap::default(),
-            previous_parents: FxHashMap::default(),
-            previous_focus: Vec::new(),
             focus_records: Vec::new(),
-            previous_paint: Vec::new(),
-            paint_records: Vec::new(),
+            mirror_rects: FxHashMap::default(),
             sent_to_adapter: false,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -419,14 +470,10 @@ impl A11y {
     /// Without it, UI Automation reports the native window's rectangle, whose corners are on the
     /// frame. NVDA looks for a status bar at the bottom-left corner.
     pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
-        std::mem::swap(&mut self.previous_parents, &mut self.nodes.parents);
-        std::mem::swap(&mut self.previous_focus, &mut self.focus_records);
-        std::mem::swap(&mut self.previous_paint, &mut self.paint_records);
         self.focus_records.clear();
-        self.paint_records.clear();
+        self.mirror_rects.clear();
         self.focus_ids.clear();
         self.node_bounds.clear();
-        std::mem::swap(&mut self.action_listeners, &mut self.previous_actions);
         self.action_listeners.clear();
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.view_type_names.clear();
@@ -434,86 +481,116 @@ impl A11y {
             .begin_frame(self.window_title.as_ref(), root_bounds);
     }
 
-    pub(crate) fn prepaint_index(&self) -> PrepaintIndex {
-        if self.is_active() {
-            PrepaintIndex {
-                nodes: self.nodes.all_nodes.len(),
-                focus: self.focus_records.len(),
-            }
-        } else {
-            PrepaintIndex::default()
+    pub(super) fn prepaint_index(&self) -> Option<PrepaintIndex> {
+        self.is_active().then(|| PrepaintIndex {
+            parent: *self.nodes.ids_stack.last().expect("accessibility root"),
+            nodes: self.nodes.all_nodes.len(),
+            focus: self.focus_records.len(),
+        })
+    }
+
+    pub(super) fn capture_section(&self, range: Range<PrepaintIndex>) -> A11ySection {
+        A11ySection {
+            nodes: self.nodes.all_nodes[range.start.nodes..range.end.nodes]
+                .iter()
+                .map(|(id, node)| RecordedNode {
+                    id: *id,
+                    node: node.clone(),
+                    parent: self.nodes.parents[id],
+                    #[cfg(any(
+                        test,
+                        debug_assertions,
+                        feature = "test-support",
+                        feature = "devtools"
+                    ))]
+                    info: self.nodes.node_info.get(id).cloned(),
+                })
+                .collect(),
+            focus: self.focus_records[range.start.focus..range.end.focus].to_vec(),
         }
     }
 
-    pub(crate) fn reuse_prepaint(
+    pub(super) fn replay_section(
         &mut self,
-        range: Range<PrepaintIndex>,
+        section: &A11ySection,
+        old_parent: NodeId,
+        new_parent: NodeId,
         delta: Point<ScaledPixels>,
     ) {
-        if !self.is_active()
-            || range.start.nodes == range.end.nodes && range.start.focus == range.end.focus
-        {
-            return;
-        }
-        let previous = self
-            .debug
-            .last_tree_update()
-            .expect("cached accessibility frame");
-        let parent = *self.nodes.ids_stack.last().expect("accessibility root");
-        let old_nodes = range.start.nodes..range.end.nodes;
-        let old_parent = previous.nodes.get(old_nodes.clone()).and_then(|nodes| {
-            nodes
-                .last()
-                .and_then(|(id, _)| self.previous_parents.get(id))
-                .copied()
-        });
-        for (id, node) in &previous.nodes[old_nodes.clone()] {
-            if !self.nodes.can_push(*id) {
+        let external = *self.nodes.ids_stack.last().expect("accessibility root");
+        let rebase = |parent| {
+            if parent == old_parent {
+                new_parent
+            } else {
+                parent
+            }
+        };
+        for entry in &section.nodes {
+            if !self.nodes.can_push(entry.id) {
                 continue;
             }
-            let old_parent_id = self.previous_parents[id];
-            let inside = self
-                .previous_indices
-                .get(&old_parent_id)
-                .is_some_and(|index| old_nodes.contains(index));
-            let new_parent = if inside { old_parent_id } else { parent };
-            self.nodes.parents.insert(*id, new_parent);
-            if !inside {
-                self.nodes.nodes_stack.last_mut().unwrap().push_child(*id);
+            let parent = rebase(entry.parent);
+            self.nodes.parents.insert(entry.id, parent);
+            if parent == external {
+                self.nodes
+                    .nodes_stack
+                    .last_mut()
+                    .unwrap()
+                    .push_child(entry.id);
             }
 
-            let mut node = node.clone();
+            let mut node = entry.node.clone();
             if !delta.is_zero()
                 && let Some(rect) = node.bounds()
             {
                 node.set_bounds(rect + accesskit::Vec2::new(delta.x.0 as f64, delta.y.0 as f64));
             }
-            self.nodes.all_nodes.push((*id, node));
+            self.nodes.all_nodes.push((entry.id, node));
             #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
-            if let Some(info) = self.debug.node_info(*id) {
-                self.nodes.record_node_info(*id, info.clone());
+            if let Some(info) = &entry.info {
+                self.nodes.record_node_info(entry.id, info.clone());
             }
         }
-        for index in range.start.focus..range.end.focus {
-            match self.previous_focus[index] {
-                FocusRecord::Focusable(id, focus) => self.set_focusable(id, focus),
-                FocusRecord::Focus(id) => self.set_focus(id),
-                FocusRecord::ActiveDescendant(id, ancestor) => {
-                    let ancestor = if Some(ancestor) == old_parent {
-                        parent
-                    } else {
-                        ancestor
-                    };
-                    self.focus_records
-                        .push(FocusRecord::ActiveDescendant(id, ancestor));
-                    self.apply_active_descendant(id, ancestor);
+        self.focus_records
+            .extend(section.focus.iter().map(|record| match *record {
+                FocusRecord::ActiveDescendant(id, parent) => {
+                    FocusRecord::ActiveDescendant(id, rebase(parent))
                 }
                 FocusRecord::ReadChildrenFirst {
+                    parent,
+                    before,
+                    first,
+                    count,
+                } => FocusRecord::ReadChildrenFirst {
+                    parent: rebase(parent),
+                    before,
+                    first,
+                    count,
+                },
+                record => record,
+            }));
+    }
+
+    pub(super) fn finish_prepaint_replay(&mut self, start: PrepaintIndex) {
+        for i in start.focus..self.focus_records.len() {
+            match self.focus_records[i] {
+                FocusRecord::Focusable(id, focus) => {
+                    self.focus_ids.insert(id, focus);
+                }
+                FocusRecord::Focus(id) => self.apply_focus(id),
+                FocusRecord::ActiveDescendant(id, parent) => {
+                    self.apply_active_descendant(id, parent)
+                }
+                FocusRecord::ReadChildrenFirst {
+                    parent,
                     before,
                     first,
                     count,
                 } => {
-                    self.read_children_first(before, first, count);
+                    // Internal nodes already contain their recorded child order.
+                    if parent == start.parent {
+                        self.apply_children_first(before, first, count);
+                    }
                 }
             }
         }
@@ -537,6 +614,18 @@ impl A11y {
     }
 
     fn read_children_first(&mut self, before: NodeId, first: NodeId, count: usize) {
+        if let Some(&parent) = self.nodes.ids_stack.last() {
+            self.apply_children_first(before, first, count);
+            self.focus_records.push(FocusRecord::ReadChildrenFirst {
+                parent,
+                before,
+                first,
+                count,
+            });
+        }
+    }
+
+    fn apply_children_first(&mut self, before: NodeId, first: NodeId, count: usize) {
         if let Some(parent) = self.nodes.nodes_stack.last_mut() {
             let children = parent.children();
             if let Some(start) = children.iter().position(|id| *id == before)
@@ -549,32 +638,23 @@ impl A11y {
                 parent.set_children(children);
             }
         }
-        self.focus_records.push(FocusRecord::ReadChildrenFirst {
-            before,
-            first,
-            count,
-        });
     }
 
-    pub(crate) fn paint_index(&self) -> usize {
-        self.paint_records.len()
-    }
-
-    pub(crate) fn record_painted_bounds(&mut self, id: NodeId, bounds: Bounds<Pixels>) {
-        self.node_bounds.insert(id, bounds);
-        self.paint_records.push(PaintRecord::Bounds(id, bounds));
-    }
-
-    pub(crate) fn record_action(
-        &mut self,
-        id: NodeId,
-        action: Action,
-        listener: A11yActionListener,
-    ) {
-        let listeners = self.action_listeners.entry(id).or_default();
-        self.paint_records
-            .push(PaintRecord::Action(id, listeners.len()));
-        listeners.push(Some((action, listener)));
+    pub(super) fn apply_paint(&mut self, operation: RecordedPaint) {
+        match operation {
+            RecordedPaint::Bounds(id, bounds) => {
+                self.node_bounds.insert(id, bounds);
+            }
+            RecordedPaint::MirrorRect(id, rect) => {
+                self.mirror_rects.insert(id, rect);
+            }
+            RecordedPaint::Action(id, action, listener) => {
+                self.action_listeners
+                    .entry(id)
+                    .or_default()
+                    .push(Some((action, listener)));
+            }
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -593,35 +673,12 @@ impl A11y {
             .collect()
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<usize>, delta: Point<Pixels>) {
-        if !self.is_active() {
-            return;
-        }
-        for index in range {
-            match self.previous_paint[index] {
-                PaintRecord::Bounds(id, bounds) => self.record_painted_bounds(id, bounds + delta),
-                PaintRecord::Action(id, index) => {
-                    if let Some((action, listener)) = self
-                        .previous_actions
-                        .get_mut(&id)
-                        .and_then(|listeners| listeners.get_mut(index))
-                        .and_then(Option::take)
-                    {
-                        self.record_action(id, action, listener);
-                    }
-                }
-            }
-        }
-    }
-
     pub(crate) fn clear_inactive(&mut self) {
         self.sent_to_adapter = false;
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.action_listeners.clear();
-        self.paint_records.clear();
-        self.previous_paint.clear();
-        self.previous_actions.clear();
+        self.mirror_rects.clear();
     }
 
     /// Snapshot the prepaint accessibility builder state so [`Window::transact`] can roll it back.
@@ -705,6 +762,13 @@ impl A11y {
         frame: debug::FrameDebugInfo,
         send_to_adapter: bool,
     ) -> Option<TreeUpdate> {
+        if !self.mirror_rects.is_empty() {
+            for (id, node) in &mut self.nodes.all_nodes {
+                if let Some(&rect) = self.mirror_rects.get(id) {
+                    node.set_bounds(rect);
+                }
+            }
+        }
         let update = self.nodes.finalize();
         let previous = self.debug.last_tree_update();
         let delta = if send_to_adapter {
@@ -755,8 +819,6 @@ impl A11y {
         );
         #[cfg(any(test, debug_assertions, feature = "test-support", feature = "devtools"))]
         self.debug.capture_node_info(&self.nodes.node_info);
-        self.previous_paint.clear();
-        self.previous_actions.clear();
         delta
     }
 
@@ -955,15 +1017,6 @@ impl A11yNodeBuilder {
             Some(index)
         } else {
             None
-        }
-    }
-
-    /// Updates the bounds of a node already popped into `all_nodes`, verifying its id.
-    pub(crate) fn set_node_bounds(&mut self, index: usize, id: NodeId, rect: accesskit::Rect) {
-        if let Some((node_id, node)) = self.all_nodes.get_mut(index)
-            && *node_id == id
-        {
-            node.set_bounds(rect);
         }
     }
 

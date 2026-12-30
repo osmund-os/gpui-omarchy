@@ -419,20 +419,49 @@ pub(crate) enum DataSourceKind {
     Drag,
 }
 
+struct ActiveSendGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveSendGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(crate) struct SourceData {
     pub kind: DataSourceKind,
     pub generation: u64,
     pub payload: MimePayload,
     pub cancel: Cancel,
+    pub active_sends: Arc<AtomicUsize>,
 }
 impl SourceData {
+    pub fn new(
+        kind: DataSourceKind,
+        generation: u64,
+        payload: MimePayload,
+        cancel: Cancel,
+    ) -> Self {
+        Self {
+            kind,
+            generation,
+            payload,
+            cancel,
+            active_sends: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn has_active_sends(&self) -> bool {
+        self.active_sends.load(Ordering::Acquire) > 0
+    }
+
     pub fn send(&self, mime: &str, fd: OwnedFd, executor: &gpui::BackgroundExecutor) {
-        let Some((bytes, cancel, permit)) = self.prepare_send(mime) else {
+        let Some((bytes, cancel, permit, active_send)) = self.prepare_send(mime) else {
             return;
         };
         executor
             .spawn(async move {
                 let _permit = permit;
+                let _active_send = active_send;
                 if let Err(error) = transfer::write(
                     File::from(fd),
                     bytes,
@@ -444,14 +473,21 @@ impl SourceData {
             })
             .detach();
     }
-    fn prepare_send(&self, mime: &str) -> Option<(Arc<[u8]>, Cancel, transfer::TransferPermit)> {
+    fn prepare_send(
+        &self,
+        mime: &str,
+    ) -> Option<(Arc<[u8]>, Cancel, transfer::TransferPermit, ActiveSendGuard)> {
         if self.cancel.load(Ordering::Acquire) {
             return None;
         }
+        let bytes = self.payload.get(mime)?;
+        let permit = transfer::TransferPermit::acquire().ok()?;
+        self.active_sends.fetch_add(1, Ordering::AcqRel);
         Some((
-            self.payload.get(mime)?,
+            bytes,
             self.cancel.clone(),
-            transfer::TransferPermit::acquire().ok()?,
+            permit,
+            ActiveSendGuard(self.active_sends.clone()),
         ))
     }
 }
@@ -622,14 +658,14 @@ mod source_identity_tests {
     fn send<P: Proxy>(
         source: &P,
         executor: &gpui::BackgroundExecutor,
-        dispatcher: &gpui::TestDispatcher,
+        dispatcher: &gpui::TestScheduler,
     ) -> Vec<u8> {
         let (reader, writer) = UnixStream::pair().unwrap();
         source
             .data::<SourceData>()
             .unwrap()
             .send("UTF8_STRING", writer.into(), executor);
-        dispatcher.run_until_parked();
+        dispatcher.run();
         transfer::read(
             File::from(OwnedFd::from(reader)),
             &transfer::cancelled(),
@@ -639,27 +675,29 @@ mod source_identity_tests {
         .unwrap()
     }
     fn exercise<P: Proxy>(kind: DataSourceKind, make: impl Fn(SourceData) -> P) {
-        let dispatcher = gpui::TestDispatcher::new(0);
-        let executor = gpui::BackgroundExecutor::new(Arc::new(dispatcher.clone()));
+        let runtime = gpui::TestRuntime::new(gpui::TestSchedulerConfig::with_seed(0));
+        let dispatcher = runtime.scheduler();
+        let executor =
+            gpui::ForegroundExecutor::from(dispatcher.foreground()).background_executor();
         let mut selection: Selection<Offer> = Selection::default();
         let mut source = |text: &str| {
             let item = ClipboardItem::new_string(text.into());
             let payload = transfer::snapshot(&item).unwrap();
             let generation = selection.set(item);
             (
-                make(SourceData {
+                make(SourceData::new(
                     kind,
                     generation,
                     payload,
-                    cancel: transfer::cancelled(),
-                }),
+                    transfer::cancelled(),
+                )),
                 selection.marker.clone(),
             )
         };
         let (old, old_marker) = source("old source");
         let (new, new_marker) = source("new source");
         assert_ne!(old.id(), new.id());
-        assert_eq!(send(&old, &executor, &dispatcher), b"old source");
+        assert_eq!(send(&old, &executor, dispatcher), b"old source");
         selection.set_offer(Some(echo(old_marker.clone())));
         assert!(!selection.cancel_source(old.data().unwrap()));
         selection.set_offer(Some(echo(old_marker)));
@@ -673,8 +711,8 @@ mod source_identity_tests {
             selection.ready().unwrap().text().as_deref(),
             Some("new source")
         );
-        assert_eq!(send(&new, &executor, &dispatcher), b"new source");
-        assert!(send(&old, &executor, &dispatcher).is_empty());
+        assert_eq!(send(&new, &executor, dispatcher), b"new source");
+        assert!(send(&old, &executor, dispatcher).is_empty());
         let receive_cancel = selection.cancel.clone();
         assert!(selection.cancel_source(new.data().unwrap()));
         assert!(receive_cancel.load(Ordering::Acquire));

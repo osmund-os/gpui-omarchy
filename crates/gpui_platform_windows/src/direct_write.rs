@@ -1759,21 +1759,26 @@ fn apply_font_features(
     let mut feature_calt = make_direct_write_feature("calt", 1);
 
     for (tag, value) in tag_values {
-        if tag.as_str() == "liga" && *value == 0 {
+        let bytes = tag.to_bytes();
+        if &bytes == b"liga" && *value == 0 {
             feature_liga.parameter = 0;
             continue;
         }
-        if tag.as_str() == "clig" && *value == 0 {
+        if &bytes == b"clig" && *value == 0 {
             feature_clig.parameter = 0;
             continue;
         }
-        if tag.as_str() == "calt" && *value == 0 {
+        if &bytes == b"calt" && *value == 0 {
             feature_calt.parameter = 0;
             continue;
         }
 
+        let feature = DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG(u32::from_le_bytes(bytes)),
+            parameter: *value,
+        };
         unsafe {
-            direct_write_features.AddFontFeature(make_direct_write_feature(tag, *value))?;
+            direct_write_features.AddFontFeature(feature)?;
         }
     }
     unsafe {

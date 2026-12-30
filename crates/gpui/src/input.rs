@@ -117,10 +117,20 @@ pub trait EntityInputHandler: 'static + Sized {
     /// See [`InputHandler::set_selected_text_range`] for details
     fn set_selected_text_range(
         &mut self,
-        _range_utf16: UTF16Selection,
+        _range_utf16: Range<usize>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+    }
+
+    /// Sets a selection while retaining its active end when supported.
+    fn set_selected_text_range_with_direction(
+        &mut self,
+        selection: UTF16Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_selected_text_range(selection.range, window, cx);
     }
 
     /// See [`InputHandler::text_length_utf16`] for details
@@ -286,13 +296,24 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
 
     fn set_selected_text_range(
         &mut self,
-        range_utf16: UTF16Selection,
+        range_utf16: Range<usize>,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.view.update(cx, |view, cx| {
             view.set_selected_text_range(range_utf16, window, cx)
         })
+    }
+
+    fn set_selected_text_range_with_direction(
+        &mut self,
+        selection: UTF16Selection,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |view, cx| {
+            view.set_selected_text_range_with_direction(selection, window, cx)
+        });
     }
 
     fn element_bounds(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Bounds<Pixels>> {
@@ -359,7 +380,7 @@ mod tests {
             }
         });
         let view = window.root(cx).unwrap();
-        let test_window = cx.test_window(window.into());
+        let test_window = cx.platform().expect_window(window.into());
         let window = AnyWindowHandle::from(window);
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(window, |_, window, cx| window.draw(cx))
@@ -441,7 +462,7 @@ mod tests {
             accepts_text_input: true,
         });
         let view = window.root(cx).unwrap();
-        let mut test_window = cx.test_window(window.into());
+        let mut test_window = cx.platform().expect_window(window.into());
         let window = AnyWindowHandle::from(window);
         let first_focus = view.read_with(cx, |view, _| view.focus_handle.clone());
         cx.update_window(window, |_, window, cx| {
@@ -587,7 +608,8 @@ mod tests {
                     .rendered_frame
                     .input_handlers
                     .iter()
-                    .all(Option::is_none)
+                    .all(|registration| registration
+                        .is_none_or(|slot| window.frame_records.input_is_checked_out(slot)))
             );
         })
         .unwrap();

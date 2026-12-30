@@ -602,8 +602,12 @@ impl WindowsWindow {
             hide_dwm_border(hwnd, windows_build_number);
         }
         this.state.border_offset.update(hwnd)?;
-        let placement =
-            retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+        let placement = retrieve_window_placement(
+            hwnd,
+            display,
+            params.window_bounds.get_bounds(),
+            &this.state.border_offset,
+        )?;
         if params.show {
             let mut placement = placement;
             if !params.focus {

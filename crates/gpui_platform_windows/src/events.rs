@@ -1412,6 +1412,7 @@ impl WindowsWindowInner {
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
+            bypass_inactive_throttling: false,
             signal_at,
             signal_source,
         });

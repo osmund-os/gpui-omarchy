@@ -819,19 +819,11 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
+    }
+
     fn activate(&self, _ignoring_other_apps: bool) {}
-
-    fn hide(&self) {}
-
-    // todo(windows)
-    fn hide_other_apps(&self) {
-        unimplemented!()
-    }
-
-    // todo(windows)
-    fn unhide_other_apps(&self) {
-        unimplemented!()
-    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
@@ -1140,12 +1132,17 @@ impl Platform for WindowsPlatform {
         should_auto_hide_scrollbars().log_err().unwrap_or(false)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        if kind == ClipboardKind::Standard {
+            write_to_clipboard(item);
+        }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        read_from_clipboard()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        match kind {
+            ClipboardKind::Standard => read_from_clipboard(),
+            _ => None,
+        }
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {

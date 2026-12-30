@@ -121,16 +121,16 @@ fn open(host: &mut Host) -> Result<(AnyWindowHandle, Entity<List>)> {
         list = Some(entity.clone());
         entity
     })?;
-    // Accessibility trees turn off the caching of views.
+    // Keep this allocation test focused on the paint lanes.
     host.set_inspected(false)?;
     Ok((window, list.expect("the window was built")))
 }
 
 /// Encodes the scene of a window again, as GPUI does for a cached view, with `extra` work.
-fn replay(scene: &mut Scene, drawn: &Scene, tape: &mut FrameTape, extra: impl FnOnce()) {
+fn replay(scene: &mut Scene, window: &Window, tape: &mut FrameTape, extra: impl FnOnce()) {
     let ((), allocated) = count_allocs(|| {
         scene.clear();
-        scene.replay(0..drawn.len(), drawn);
+        window.replay_rendered_paint(scene);
         scene.finish();
         extra();
     });
@@ -151,16 +151,15 @@ fn a_steady_frame_allocates_nothing_and_an_injected_allocation_is_found() -> Res
     let label = Fixture::new(|| div().size_full().bg(rgb(0x3355aa)).child("Steady"));
     let window = crate::common::open(&mut host, label, 1.)?;
     let (steady, faulty) = host.update_window(window, |window, _| {
-        let drawn = window.rendered_scene();
         let mut scene = Scene::default();
         let mut steady = FrameTape::with_capacity(20);
         while !steady.is_full() {
-            replay(&mut scene, drawn, &mut steady, || ());
+            replay(&mut scene, window, &mut steady, || ());
         }
         let mut faulty = FrameTape::with_capacity(20);
         while !faulty.is_full() {
             let is_faulty = faulty.steps().len() == 12;
-            replay(&mut scene, drawn, &mut faulty, || {
+            replay(&mut scene, window, &mut faulty, || {
                 if is_faulty {
                     drop(black_box(Box::new([0_u8; 48])));
                 }
@@ -215,16 +214,12 @@ fn an_idle_window_allocates_nothing() -> Result<()> {
 
 /// How many app updates `work` ends.
 fn count_updates(host: &mut Host, work: impl FnOnce(&mut Host) -> Result<()>) -> Result<usize> {
-    // The host ends some updates of its own after it read a count, as many each time.
-    let before = host.update(|cx| cx.effect_flushes())?;
-    let read = host.update(|cx| cx.effect_flushes())?;
+    let before = host.read(|cx| cx.effect_flushes());
     work(host)?;
-    let after = host.update(|cx| cx.effect_flushes())?;
-    Ok(after - read - (read - before))
+    Ok(host.read(|cx| cx.effect_flushes()) - before)
 }
 
-/// The end of an app update visits every window, so a step that ended one update for each window
-/// would take quadratic time.
+/// An idle step does the same number of app updates regardless of window count.
 #[test]
 fn an_idle_step_ends_as_many_updates_with_many_windows_as_with_one() -> Result<()> {
     let mut counts = Vec::new();
@@ -252,6 +247,42 @@ fn an_idle_step_ends_as_many_updates_with_many_windows_as_with_one() -> Result<(
     Ok(())
 }
 
+#[test]
+fn refreshing_every_window_visits_windows_linearly() -> Result<()> {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut counts = Vec::new();
+    for windows in [1, 8, 32] {
+        let mut host = host(even_text(), HeadlessBackend::Noop);
+        let mut fixtures = Vec::new();
+        for _ in 0..windows {
+            let draws = Rc::new(Cell::new(0));
+            let view = Fixture::new({
+                let draws = draws.clone();
+                move || {
+                    draws.set(draws.get() + 1);
+                    div().size_full()
+                }
+            });
+            fixtures.push((crate::common::open(&mut host, view, 1.)?, draws));
+        }
+        for (_, draws) in &fixtures {
+            draws.set(0);
+        }
+
+        let before = host.read(|cx| cx.window_maintenance_visits());
+        let mut tape = FrameTape::with_capacity(1);
+        host.record(fixtures[0].0, &mut tape, |_, cx| cx.refresh_windows())?;
+        assert!(tape.steps()[0].drew);
+        assert!(fixtures.iter().all(|(_, draws)| draws.get() == 1));
+        let visits = host.read(|cx| cx.window_maintenance_visits()) - before;
+        counts.push((windows, visits));
+    }
+    println!("window maintenance visits by window count: {counts:?}");
+    assert_eq!(counts, [(1, 4), (8, 32), (32, 128)]);
+    Ok(())
+}
+
 /// A window that drew 400 frames, one every half second, and what that cost.
 struct Minutes {
     // Dropped before the host, which reports entities that outlive it.
@@ -268,7 +299,6 @@ fn draw_for_minutes(reclaims_memory: bool) -> Result<Minutes> {
     let mut host = host(even_text(), HeadlessBackend::Noop);
     host.update(|cx| cx.set_reclaims_memory(reclaims_memory))?;
     // Tasks that are due run while the clock moves, so the app must not be in use then.
-    let executor = host.update(|cx| cx.background_executor().clone())?;
     let (window, list) = open(&mut host)?;
     let mut frames = FrameTape::with_capacity(400);
     let (mut wakes, mut allocs_between) = (0, 0);
@@ -277,9 +307,8 @@ fn draw_for_minutes(reclaims_memory: bool) -> Result<Minutes> {
             list.update(cx, |_, cx| cx.notify())
         })?;
         // Never the 10 seconds after which a window counts as idle.
-        wakes += count_updates(&mut host, |_| {
-            let ((), allocated) =
-                count_allocs(|| executor.advance_clock(Duration::from_millis(500)));
+        wakes += count_updates(&mut host, |host| {
+            let ((), allocated) = count_allocs(|| host.advance_clock(Duration::from_millis(500)));
             allocs_between += allocated.allocs;
             Ok(())
         })?;
@@ -342,10 +371,9 @@ fn a_window_that_draws_for_minutes_allocates_as_much_as_without_reclaim() -> Res
     }
     assert!(room(host)? >= SPIKE);
     host.set_visibility(*window, WindowVisibility::Hidden)?;
-    let executor = host.update(|cx| cx.background_executor().clone())?;
-    executor.advance_clock(Duration::from_millis(999));
+    host.advance_clock(Duration::from_millis(999));
     assert!(room(host)? >= SPIKE);
-    executor.advance_clock(Duration::from_millis(1));
+    host.advance_clock(Duration::from_millis(1));
     assert!(room(host)? < 100);
     Ok(())
 }

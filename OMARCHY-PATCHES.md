@@ -719,8 +719,8 @@ without either has neither the methods nor the state behind them.
   `App::reserve_all_window_frame_statistics` does so for all open windows in one
   pass that runs no effects. Without the `profiler` feature both do nothing.
 - `Window::perform_a11y_action` acts on a node as assistive technology would.
-- `HeadlessAppContext::test_window`, with `test-support` only, returns the test
-  window behind a handle, to resize it or change its appearance.
+- With `test-support`, `TestAppContext::platform().window(handle)` returns the
+  test window behind a handle, to resize it or change its appearance.
 
 ### What the crate does
 
@@ -1023,3 +1023,165 @@ much changed and however many blurs there are. A blur that is not drawn takes no
 - Only the wgpu renderer draws it. Others leave the content sharp.
 - An element's own shadow is painted after its blur, so it is not blurred.
 - Whether a notification server uses the hints is up to the server.
+
+## Wave 5C-3 text layout and fonts
+
+- Port upstream #519 with one visual row model for painting, alignment, and
+  coordinate queries. A row borrows its glyphs. Wrapped bidi rows keep their
+  fork-specific reshaping and caret stops, and placement keeps the UAX #14
+  hanging-space rules. Soft-wrap carets expose both affinities. Hard and soft
+  rows share the line-clamp budget, including when truncating at a hard break.
+- Port #313, #359, #380, #469, and #471 for named and intermediate weights,
+  ordered fallback faces, Unicode cmap selection, and fallback-only faces
+  without an m. Font IDs continue to carry their locale epoch. Linux installed
+  faces still load on demand, and custom font bytes survive epoch replacement.
+- Port #319, #385, #386, #417, and #430. Requested fonts define line metrics,
+  and the missing-glyph sink receives the whole grapheme and its spacing class.
+  Swash routes COLR layers and embedded color glyphs to the color atlas. COLRv1
+  outlines use the text color. The shared face metadata uses the existing
+  Skrifa dependency. Feature tags are validated and the legacy Zed family
+  aliases are removed.
+- Port #484 and #363, retaining glyph order inside an RTL cluster and fixing the
+  order of adjacent RTL clusters shaped in different fonts. Keep the fork's
+  no-wrap workaround for a leading span that opposes the paragraph direction.
+- Port #527, #639, #930, and #942 for fractional measurement limits, raster
+  clipping, OpenType bounds, negative subpixel origins, and correct baseline
+  descent. Keep the BGR LCD defaults, four horizontal glyph variants, and
+  cross-frame tile reuse. Raster clipping keeps cached views' replay bounds.
+- Port #1134 and #1203 for partial family overrides and coalescing decorations
+  by their resolved colors. Text fading, cap trimming, and fractional test
+  layout stay on the existing platform and rendering paths.
+
+Apple, Windows, and web backend changes are outside the Linux scope. The port
+uses the existing font cache, layout keys, bidi reshape and UAX #14 wrapping,
+and keeps the optional dependency graph.
+
+## Wave 5C-4 platform, clipboard and input
+
+Linux and shared changes were selected from upstream
+`20a819b73dec78cdbbe7cdf08584f929d6a16b77`.
+
+| Upstream | Port and fork adaptations |
+| --- | --- |
+| #350 | Pass `WindowBounds` as the sole initial geometry. Keep the fork's pre-commit Wayland and initial headless state, with the existing fallback for other windows. Skip Windows window management. |
+| #366 | Use optional sample time for touch velocity and dispatch time for other gesture timers. Keep Wayland's touch-to-pointer and phased scroll path. Skip iOS and browser clock conversion. |
+| #435 | Keep the device-pixel stroke width and use unrounded scaled thickness for the wave geometry. Keep the instance stride and pass the wave thickness from vertex to fragment in both wgpu instance transports. Skip Apple and Windows shaders. |
+| #449 | Read keymap bytes before the first NUL. Keep the previous keyboard state when a keymap fails to load and keep the existing missing-keymap guards. The Wayland feature uses the existing memmap2 dependency version. |
+| #541 | Cancel modifier taps on other inputs, caps-lock transitions, and activation changes. Keep keypad and physical-key metadata on real events and use keyboard modality on a synthesized tap. Wayland activates the focused window on keyboard enter even when the seat has no keymap. |
+| #551 | Port shared bounds and display updates and X11 placement. Keep the existing renderer sizing and ConfigureNotify synchronization. Skip macOS display wake and native Apple and Windows setters. |
+| #553 | Move menu ownership to App and put the keyboard mapper on the active layout. Keep the XKB mapper, layout generation, and existing fork optional capabilities. Skip upstream release workflow instructions. |
+| #645 | Set Wayland title and app ID at toplevel creation while keeping the first empty commit ahead of renderer creation. |
+| #715 | The existing X11 selection and Wayland source already send typed image bytes through the MIME snapshot. Keep those transports and test a mixed image and text offer. Skip the upstream single-image clipboard helpers. |
+| #770 | Gate protocol-specific methods using GPUI's resolved features and retain deprecated application fallbacks. Keep shared fork frame, rest, drag, input area, and rendering hooks. Skip foreign backend implementations and their release tooling. |
+| #763 | Apply cursor-hide policy to text committed or composed through PlatformInputHandler. Keep the full Wayland v3 batch and XIM empty-preedit guard, and use the pointer-press path for compose completion. |
+| #780 | Resolve a single executable name beside the current program through the shared helper. Skip Windows extension handling at the backend call site. |
+| #796 | Remove Zed service routing, action namespaces, and secondary-window size policy. Linux stores and looks up caller-supplied credential keys. Keep the fork's credential feature gate and headless environment aliases. Credentials saved by earlier builds used the `url` attribute and require migration to `credential-key` or a new sign-in. Skip foreign backend names and private pasteboard metadata. |
+| #822 | Resolve page deltas against each scrolled viewport, including scroll axis redirection and the inspector. Keep mirror and presentation transforms. Skip Windows wheel configuration, browser event conversion, and their native tests. |
+| #885 | Forward the optional starting folder through the test platform and the Linux portal path. Resolve relative or unreadable directories on the background executor. Skip Apple and Windows picker implementations. |
+| #940 | Preserve the fork's US-position table and verify the angle bracket mappings with a non-Latin XKB group. |
+| #945 | Add the illumos OS identity and headless facade path. Wayland and X11 remain Linux and FreeBSD features. Skip upstream documentation site changes. |
+| #965 | Route standard and primary selections through ClipboardKind and retain deprecated App aliases. Keep native ownership, async acquisition, error reporting, and MIME negotiation. Skip foreign backend implementations and the fork's unused legacy X11 adapter. |
+| #994 | Let the backend report hover and default quit behavior. Share typed-character matching and keep Linux layout-specific binding display, round-tripping, and AltGr handling. Skip foreign backend implementations. |
+| #1160 | Guard both XKB reads, retaining the old state on a failed refresh. Keep X11 keyboard repeat and event processing. |
+| #1195 | The fork already reads the entire drop property up to its bounded transfer size and rejects truncated replies. Keep that bound and the XDND replies, and test a URI list over 4 KiB. |
+| #1216 | Clamp Wayland drawable size while preserving compositor-assigned layer-shell protocol sizes, deferred configure handling, and presentation feedback. |
+| #1238 | Track whether the pointer is inside while retaining its last position. Keep the fork's successfully presented hitbox selection, mirrored captures, and native drag exit ordering. Skip web and Windows pointer-enter changes. The pointer hover callback exposes PointerHoverChange with separate enter, exit, and pending-exit events. |
+
+Range-only input handlers receive selection offsets through the default
+`set_selected_text_range_with_direction` method. Direction-aware handlers
+receive both offsets and the active end from Wayland text-input-v3.
+`Keystroke` retains its defaulted `is_keypad` and `us_key` fields.
+
+## Wave 5C-5 frame records and core UI
+
+Linux and shared changes were selected from upstream
+`20a819b73dec78cdbbe7cdf08584f929d6a16b77`. Foreign backends, upstream
+release-note fragments and shader workflow edits are outside this port.
+
+| Upstream | Port and fork adaptations |
+| --- | --- |
+| #648, #609 | Own paint operations, ordered hitboxes, tooltips, input handler checkout, pointer and tab effects, touched element states, and sparse accessibility captures in a persistent FrameRecord tree. Preserve cumulative device-pixel shifts, cache identity for memo, completed-paint eligibility, and flattened scene snapshots. The fork retains frame-local dispatch, deferred draw, text layout and mirror/present projections, including per-mask transforms and the last successfully presented pointer state. Cache reuse remains available with AccessKit active. Adapt the four cached-tree oracles to the fork test context and retain the existing renderer damage and devtools tests. |
+| #309, #310 | Reuse glyph paint preparation by font and color with the fork's placed visual rows, clipping, fade, and RTL shaping. Replay paint from records directly into the scene, with the existing reusable layer buffers and ordering scratch. |
+| #333, #436 | Cache the raw layout origin beside its absolute snapped bounds and clamp painted radii against the snapped quad. Retain the fork's absolute-edge rounding and shader clipping. |
+| #434 | Supply intrinsic text baselines to Taffy for flex alignment. Preserve the fork's text trimming and measurement setup. Baseline-aligned text moves vertically in the text baseline and shaping catalog scenes. |
+| #411, #534 | Keep stable hitbox slots for mirroring while ordering nested deferred hits by paint priority. Retain fork present deferral and platform-control hitboxes, replaying the latter in paint order. |
+| #423, #559 | The fork already rolls back accessibility capture and requires a completed paint. Keep those checks, rewind the active record on transactional prepaint rollback, and invalidate a reused projection until its paint completes. |
+| #464, #518, #594, #933 | Register interactive text listeners every draw and report hover re-entry and exit. Install active and group-drag feedback on elements without other pointer handlers; preserve fork hover events and replay group binding across records. |
+| #556, #563 | Release cancelled subscription callbacks outside registry borrows and restore the previous task profiler timing when nested polling exits. |
+| #560, #756, #845, #1126 | Keep existing list scroll intent through intrinsic measurement and visible range clamping. Apply the uniform height to new and invalidated rows and retain measured row bounds and the fork's sticky header summaries. |
+| #590, #846, #924 | Add named styles and explicit angle constructors. Keep deprecated percentage rotations for callers and preserve fractional display formatting. Round color channels while retaining the fork's BGRA unpremultiplication behavior. The application and scheduler API changes near #924 belong to the next wave. |
+| #604, #608, #617 | Extract reusable assets, geometry, paths, easing, and transformation types. Limit visibility where Linux and shared callers permit it and retain public fork inspection, profiler, headless and compatibility types. Skip Apple and Metal build-script paths and the upstream shader-publish workflow. |
+| #610, #611, #612 | Move drag transitions into App, tab registration into Window and reusable interactivity out of Div. Retain native drag exit timing, the compact arena-backed Div state, and fork scroll, tooltip and hover behavior. |
+| #621, #622 | Move style painting into Window, preserving backdrop blur. Decouple atlas and scene data from Window and platform implementations. Keep fork native-view and image lifetime hooks. Skip Metal paths and shader-publish workflow updates. |
+| #623, #624 | Separate focus handle lifetime and dispatch from window policy. Keep modal focus restore, the window dispatch profiler and existing action propagation. |
+| #759, #799, #810 | Ignore held activation after focus transfer, avoid installing an empty invalidator on notify, and add in-place drawing state access for the image, text, animation and interactivity paths. State checkout still supports the fork's cached view and text layout lifetimes. |
+| #948, #950, #980, #981, #982 | Clear hover in keyboard modality, preserve key context grouping, reject malformed predicates and keystrokes, and apply overlapping highlights in order. |
+| #1125, #1133, #1157, #1163, #1201 | Keep oversized tooltips at the far edge, report scrolled child positions, skip invalid proxy values using existing HTTP client features, avoid a re-entrant example focus update, and guard degenerate object-fit sizes. |
+
+The memory pressure path trims pooled record buffers with the same
+high-water policy as the frame projections. Full trim drops the spare pool.
+The scheduler and test context stay on the pre-5C-6 APIs.
+
+## Wave 5C-6 scheduler and application contexts
+
+The Linux scheduler still dispatches foreground work through calloop, grows
+the fork's existing cooperative worker pool on demand, and services delayed
+runnables on its timer thread. Timers now return `Timer`. Blocking work has a
+separate pool, and dedicated sessions keep local futures and their cancellation
+on their named thread. The scheduler keeps Linux thread priority and the
+fork's timed-wait lock-order regression. Scoped background execution was
+removed with upstream #482.
+
+This ports the Linux and shared portions of #352, #475, #480, #482, #768,
+#771, #804, #968, #972, #991, and #993. The scheduler uses the upstream
+`async-task` revision for `WeakWaker`, which is absent from crates.io 4.8.0.
+The WebAssembly thread package is excluded.
+
+Application configuration now builds the app at launch. Embedded callers use
+`ApplicationHandle` with scoped read and update access. `WindowContext` and
+`GlobalContext` carry the deprecated `VisualContext` and `BorrowAppContext`
+aliases. The embedded test harness uses a `TestAppContext` builder, owned
+visual contexts, and a deterministic scheduler session per app. Call
+`run_frame()` for one display tick or `run_until_parked_with_frame()` to
+drain tasks around it. `run_until_parked()` only drains tasks.
+
+This ports #888, #890, #893, #920, #921, #922, #925, #926, #931, #935, #936,
+#938, #957, #961, #963, #966, #995, and #1220. The simulated platform tracks
+input and placement and keeps the per-app credential store and queued
+one-shot failures. The test macro still cleans up sibling apps after a panic.
+Devtools and the visual catalog use the same headless test builder and keep
+the fork's text system, renderer selection, frame feedback, and memory
+reclamation hooks.
+
+## Wave 5C-7 validation
+
+The final Wave 5C upstream base is `20a819b73d`. The fork's `gpui` package
+omits `links = "gpui"`, allowing Cargo to resolve Kit's optional GPUI Fast
+alongside the official GPUI family in the lockfile. The empty
+`gpui_scheduler/wasm-threads` feature lets Cargo resolve the web backend's
+feature request on Linux without adding `wasm_thread`.
+
+With `longbridge/gpui-kit` at `1f2938c2a321dfd5de0bdfd0c8f8d88200d35048`
+and the crates.io GPUI family patched to this fork, all three Linux profiles
+resolved one active `gpui` core with zero resolver errors. The range setter
+`set_selected_text_range(Range<usize>)` and defaulted
+`set_selected_text_range_with_direction(UTF16Selection)` cleared `E0053`
+with Kit's selection handler unchanged.
+
+Pristine Kit reached rustc in every profile. Its base crate reported
+`E0061` for the missing scroll viewport and `E0004` for `ScrollDelta::Pages`.
+Default and Wayland-only also reported `E0599` for the test scheduler query.
+After adapting the base crate, compilation exposed `E0063` for missing
+`Keystroke` fields, `E0423` for the private `FontFeatures` constructor and
+`E0061` for a carousel scroll viewport. Kit's test helper also needed to
+call `Window::draw` directly because the fork clears the arena internally.
+
+| Linux profile with scratch Kit adaptations | `cargo check --all-targets` | `cargo test` smoke tests |
+| --- | --- | --- |
+| Default Kit features | Passed | 1 passed |
+| Wayland-only (`gpui-pre,component`) | Passed | 1 passed |
+| Default plus Kit `test-support` and `gpui_semantic`, `gpui_motion`, `gpui_devtools` | Passed | 2 passed |
+
+The smoke consumer tests Kit's exports and action macro. The add-on profile
+also initializes Kit and draws a simulated window with the devtools text
+system, routes a semantic field key, and exercises a motion primitive.

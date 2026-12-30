@@ -1,5 +1,10 @@
+use gpui::ClipboardKind;
+use std::{fs::File, os::fd::OwnedFd};
 #[path = "drag_icon.rs"]
 mod drag_icon;
+#[cfg(test)]
+#[path = "external_drag_tests.rs"]
+mod external_drag_tests;
 #[path = "input_host.rs"]
 mod input_host;
 #[cfg(test)]
@@ -98,6 +103,10 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 use super::{
     click::ClickState,
     display::{WaylandDisplay, refresh_interval_from_millihertz},
+    external_drag::{
+        ActiveExternalDrag, DragEffects, DragSourceEvent, EXTERNAL_DRAG_FINISH_TIMEOUT,
+        ExternalDragManager,
+    },
     ime::{ImeCursorRectangle, ImeSession, TextInputRequests},
     ime_context::{Preedit, SurroundingText},
     ime_events::{self, ImeHost, ImeWindow},
@@ -468,7 +477,7 @@ pub(crate) struct WaylandClientState {
     /// The compose table is read when the first key needs it, as compiling it would delay the first frame.
     compose_pending: bool,
     drag: DragState,
-    external_drag: Option<ExternalDrag>,
+    external_drags: ExternalDragState,
     pending_drag_end: Rc<Cell<bool>>,
     retired_drag_icons: Vec<DragIcon>,
     click: ClickState,
@@ -503,6 +512,12 @@ pub(crate) struct WaylandClientState {
 }
 
 type DragState = super::drag::DragState<DataOffer<WlDataOffer>, WaylandWindowStatePtr>;
+type ExternalDragState = ExternalDragManager<
+    wl_data_source::WlDataSource,
+    DragIcon,
+    WaylandWindowStatePtr,
+    RegistrationToken,
+>;
 
 /// What lifted a native drag: a held left button, or a key with the pointer left where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,17 +547,6 @@ pub(crate) fn drag_serial(
         }
         DragOrigin::Keyboard => None,
     }
-}
-
-pub(crate) struct ExternalDrag {
-    source: wl_data_source::WlDataSource,
-    token: super::drag::DragToken,
-    icon: Option<DragIcon>,
-    window: WaylandWindowStatePtr,
-    source_id: u64,
-    action: Option<gpui::NativeDragAction>,
-    // The actions this source offered, so a drop the compositor never reported an action for can still name it.
-    offered: Vec<gpui::NativeDragAction>,
 }
 
 #[cfg(test)]
@@ -797,7 +801,9 @@ impl WaylandClientStatePtr {
     }
 
     pub fn can_start_external_drag(&self) -> bool {
-        !self.get_client().borrow().pending_drag_end.get()
+        let client = self.get_client();
+        let state = client.borrow();
+        !state.external_drags.is_active() && !state.pending_drag_end.get()
     }
 
     /// Hyprland only (see drag_serial); a later compositor cancel arrives as the source's cancelled event.
@@ -816,35 +822,43 @@ impl WaylandClientStatePtr {
         let Some(window) = get_window(&mut state, &surface.id()) else {
             return false;
         };
-        if !state
-            .external_drag
-            .as_ref()
-            .is_some_and(|drag| drag.window.ptr_eq(&window))
-        {
+        let (cancelled, effects) = state
+            .external_drags
+            .cancel_for_window(|drag_window| drag_window.ptr_eq(&window));
+        if !cancelled {
             return false;
         }
-        let mut drag = state.external_drag.take().unwrap();
-        crate::linux::transfer::notify_drag(
-            &state.common,
-            gpui::NativeDragEvent {
-                source_id: drag.source_id,
-                action: drag.action,
-                phase: gpui::NativeDragPhase::Cancelled,
-            },
-        );
-        if let Some(source) = drag.source.data::<SourceData>() {
-            source
-                .cancel
-                .store(true, std::sync::atomic::Ordering::Release);
+        let ended_windows = state.apply_external_drag_effects(self, effects);
+        if !ended_windows.is_empty() {
+            let loop_handle = state.loop_handle.clone();
+            let pending_drag_end = state.pending_drag_end.clone();
+            let client_weak = self.clone();
+            let ended_targets: Vec<_> = ended_windows
+                .into_iter()
+                .map(|window| (window.surface().id(), window.weak_state()))
+                .collect();
+            drop(state);
+            dispatch_drag_ended(&loop_handle, pending_drag_end, move |input| {
+                let Some(client) = client_weak.try_get_client() else {
+                    return;
+                };
+                let live_windows: Vec<_> = {
+                    let state = client.borrow();
+                    ended_targets
+                        .into_iter()
+                        .filter_map(|(surface_id, weak_state)| {
+                            let registered = state.windows.get(&surface_id)?;
+                            registered
+                                .matches_weak(&weak_state)
+                                .then(|| registered.clone())
+                        })
+                        .collect()
+                };
+                for window in live_windows {
+                    window.handle_input(input.clone());
+                }
+            });
         }
-        drag.source.destroy();
-        state.retire_drag_icon(drag.icon.take());
-        let loop_handle = state.loop_handle.clone();
-        let pending_drag_end = state.pending_drag_end.clone();
-        drop(state);
-        dispatch_drag_ended(&loop_handle, pending_drag_end, move |input| {
-            drag.window.handle_input(input);
-        });
         true
     }
 
@@ -861,7 +875,7 @@ impl WaylandClientStatePtr {
             return false;
         };
 
-        let (Some(data_device_manager), Some(data_device)) = (
+        let (Some(data_device_manager), Some(_)) = (
             state.globals.data_device_manager.as_ref(),
             state.data_device.as_ref(),
         ) else {
@@ -881,7 +895,7 @@ impl WaylandClientStatePtr {
             state.button_pressed,
             pointer_here,
             keys_here,
-            state.external_drag.is_some() || state.pending_drag_end.get(),
+            state.external_drags.is_active() || state.pending_drag_end.get(),
             state.drag.is_hyprland(),
             &state.serial_tracker,
         ) else {
@@ -943,12 +957,12 @@ impl WaylandClientStatePtr {
         }
         let source = data_device_manager.create_data_source(
             &state.globals.qh,
-            SourceData {
-                kind: DataSourceKind::Drag,
-                generation: source_id,
-                payload: payload.clone(),
-                cancel: crate::linux::transfer::cancelled(),
-            },
+            SourceData::new(
+                DataSourceKind::Drag,
+                source_id,
+                payload.clone(),
+                crate::linux::transfer::cancelled(),
+            ),
         );
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
@@ -997,6 +1011,10 @@ impl WaylandClientStatePtr {
                 None
             }
         };
+        let stale_effects = state.external_drags.retire_finishing_for_new_drag();
+        let stale_ended = state.apply_external_drag_effects(self, stale_effects);
+        debug_assert!(stale_ended.is_empty());
+        let data_device = state.data_device.as_ref().unwrap();
         data_device.start_drag(
             Some(&source),
             surface,
@@ -1007,12 +1025,13 @@ impl WaylandClientStatePtr {
             icon.surface().commit();
         }
         state.drag.native_started();
-        state.external_drag = Some(ExternalDrag {
+        state.external_drags.set_active(ActiveExternalDrag {
             source,
             token,
             icon,
             window,
             source_id,
+            start_serial: serial,
             action: None,
             offered,
         });
@@ -1047,7 +1066,6 @@ impl WaylandClientStatePtr {
         let layout = state.keyboard_layout.follow(state.keymap_state.as_ref());
         let changed = layout.is_some();
         if let Some(layout) = layout {
-            state.common.borrow_mut().keyboard_mapper = Some(layout.mapper());
             state.keyboard_layout = layout;
         }
 
@@ -1075,28 +1093,11 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
-        if state
-            .external_drag
-            .as_ref()
-            .is_some_and(|drag| drag.window.ptr_eq(&closed_window))
-        {
-            let mut drag = state.external_drag.take().unwrap();
-            if let Some(source) = drag.source.data::<SourceData>() {
-                source
-                    .cancel
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            drag.source.destroy();
-            state.retire_drag_icon(drag.icon.take());
-            crate::linux::transfer::notify_drag(
-                &state.common,
-                gpui::NativeDragEvent {
-                    source_id: drag.source_id,
-                    action: drag.action,
-                    phase: gpui::NativeDragPhase::Cancelled,
-                },
-            );
-        }
+        let effects = state
+            .external_drags
+            .drop_window(|drag_window| drag_window.ptr_eq(&closed_window));
+        let ended_windows = state.apply_external_drag_effects(self, effects);
+        debug_assert!(ended_windows.is_empty());
         if let Some(window) = state.mouse_focused_window.take() {
             if window.ptr_eq(&closed_window) {
                 state.hover_motion.take();
@@ -1122,6 +1123,53 @@ impl WaylandClientStatePtr {
 }
 
 impl WaylandClientState {
+    fn apply_external_drag_effects(
+        &mut self,
+        client_ptr: &WaylandClientStatePtr,
+        effects: DragEffects<DragIcon, WaylandWindowStatePtr, RegistrationToken>,
+    ) -> Vec<WaylandWindowStatePtr> {
+        for event in effects.events {
+            crate::linux::transfer::notify_drag(&self.common, event);
+        }
+        for icon in effects.retired_icons {
+            self.retire_drag_icon(Some(icon));
+        }
+        for token in effects.cancel_timers {
+            self.loop_handle.remove(token);
+        }
+        if let Some(finish_id) = effects.schedule_finish_timer {
+            let this = client_ptr.clone();
+            match self.loop_handle.insert_source(
+                Timer::from_duration(EXTERNAL_DRAG_FINISH_TIMEOUT),
+                move |_, _, _| {
+                    let Some(client) = this.0.upgrade() else {
+                        return TimeoutAction::Drop;
+                    };
+                    let ended_windows = {
+                        let mut state = client.borrow_mut();
+                        let effects = state.external_drags.expire_finishing(finish_id);
+                        state.apply_external_drag_effects(&this, effects)
+                    };
+                    dispatch_ended_windows(ended_windows);
+                    TimeoutAction::Drop
+                },
+            ) {
+                Ok(token) => {
+                    if let Some(unused) = self.external_drags.set_finish_timer(finish_id, token) {
+                        self.loop_handle.remove(unused);
+                    }
+                }
+                Err(error) => {
+                    log::error!("Failed to schedule external drag finish timeout: {error}");
+                }
+            }
+        }
+        if effects.flush_connection {
+            let _ = self.clipboard.connection.flush();
+        }
+        effects.ended_windows
+    }
+
     fn retire_drag_icon(&mut self, icon: Option<DragIcon>) {
         if let Some(mut icon) = icon {
             icon.finish();
@@ -1191,30 +1239,28 @@ pub struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
-        let (loop_handle, registrations) = {
+        let (loop_handle, registrations, drag_timers) = {
             let mut state = self.0.borrow_mut();
+            let (icons, drag_timers, destroyed_any) = state.external_drags.shutdown();
+            for icon in icons {
+                state.retire_drag_icon(Some(icon));
+            }
+            if destroyed_any {
+                let _ = state.clipboard.connection.flush();
+            }
             (
                 state.loop_handle.clone(),
                 std::mem::take(&mut state.registrations),
+                drag_timers,
             )
         };
-        for token in registrations {
+        for token in registrations.into_iter().chain(drag_timers) {
             loop_handle.remove(token);
         }
 
         let mut state = self.0.borrow_mut();
-        if let Some(mut drag) = state.external_drag.take() {
-            if let Some(source) = drag.source.data::<SourceData>() {
-                source
-                    .cancel
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-            drag.source.destroy();
-            state.retire_drag_icon(drag.icon.take());
-        }
         state.retired_drag_icons.clear();
         state.windows.clear();
-        state.common.borrow_mut().keyboard_mapper = None;
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
@@ -1437,7 +1483,7 @@ impl WaylandConnection {
             compose_state: None,
             compose_pending: false,
             drag: DragState::new(hyprland),
-            external_drag: None,
+            external_drags: ExternalDragState::default(),
             pending_drag_end: Rc::new(Cell::new(false)),
             retired_drag_icons: Vec::new(),
             click: ClickState::default(),
@@ -1780,7 +1826,11 @@ impl WaylandConnection {
             token.set_surface(&context.requesting_surface);
             token.commit();
         } else {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             open_uri_internal(executor, uri, None, state.graphical_environment.clone());
         }
     }
@@ -1798,7 +1848,11 @@ impl WaylandConnection {
             token.set_surface(&context.requesting_surface);
             token.commit();
         } else {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             reveal_path_internal(executor, path, None, state.graphical_environment.clone());
         }
     }
@@ -1828,7 +1882,14 @@ impl WaylandConnection {
         true
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
+        match kind {
+            ClipboardKind::Standard => self.write_to_clipboard(item),
+            ClipboardKind::Primary => self.write_to_primary(item),
+        }
+    }
+
+    fn write_to_primary(&self, item: gpui::ClipboardItem) {
         use crate::linux::transfer;
         let mut state = self.0.borrow_mut();
         let (Some(manager), Some(device), Some(serial)) = (
@@ -1856,12 +1917,12 @@ impl WaylandConnection {
         let generation = state.clipboard.primary.set(item);
         let source = manager.create_source(
             &state.globals.qh,
-            SourceData {
-                kind: DataSourceKind::Primary,
+            SourceData::new(
+                DataSourceKind::Primary,
                 generation,
-                payload: payload.clone(),
-                cancel: transfer::cancelled(),
-            },
+                payload.clone(),
+                transfer::cancelled(),
+            ),
         );
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
@@ -1879,7 +1940,7 @@ impl WaylandConnection {
         );
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         use crate::linux::transfer;
         let mut state = self.0.borrow_mut();
         let (Some(manager), Some(device), Some(serial)) = (
@@ -1907,12 +1968,12 @@ impl WaylandConnection {
         let generation = state.clipboard.selection.set(item);
         let source = manager.create_data_source(
             &state.globals.qh,
-            SourceData {
-                kind: DataSourceKind::Clipboard,
+            SourceData::new(
+                DataSourceKind::Clipboard,
                 generation,
-                payload: payload.clone(),
-                cancel: transfer::cancelled(),
-            },
+                payload.clone(),
+                transfer::cancelled(),
+            ),
         );
         for representation in payload.representations() {
             source.offer(representation.mime_type().to_owned());
@@ -1930,34 +1991,27 @@ impl WaylandConnection {
         );
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-        let item = self.0.borrow().clipboard.read_primary();
+    pub(crate) fn read_clipboard(&self, kind: ClipboardKind) -> Option<gpui::ClipboardItem> {
+        let primary = kind == ClipboardKind::Primary;
+        let item = {
+            let state = self.0.borrow();
+            if primary {
+                state.clipboard.read_primary()
+            } else {
+                state.clipboard.read()
+            }
+        };
         if item.is_none() {
-            WaylandClientStatePtr(Rc::downgrade(&self.0)).prefetch(true);
+            WaylandClientStatePtr(Rc::downgrade(&self.0)).prefetch(primary);
         }
         item
     }
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        let item = self.0.borrow().clipboard.read();
-        if item.is_none() {
-            WaylandClientStatePtr(Rc::downgrade(&self.0)).prefetch(false);
-        }
-        item
-    }
-    pub(crate) fn read_from_primary_async(
+
+    pub(crate) fn read_clipboard_async(
         &self,
+        kind: ClipboardKind,
     ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
-        self.read_selection_async(true)
-    }
-    pub(crate) fn read_from_clipboard_async(
-        &self,
-    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
-        self.read_selection_async(false)
-    }
-    fn read_selection_async(
-        &self,
-        primary: bool,
-    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        let primary = kind == ClipboardKind::Primary;
         let mut state = self.0.borrow_mut();
         let receiver = if primary {
             state.clipboard.primary.subscribe()
@@ -2252,11 +2306,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for WaylandClientStatePtr {
         }
         let client = this.get_client();
         let mut state = client.borrow_mut();
-        if let Some(icon) = state
-            .external_drag
-            .as_mut()
-            .and_then(|drag| drag.icon.as_mut())
-        {
+        if let Some(icon) = state.external_drags.active_icon_mut() {
             icon.release(buffer);
         }
         for icon in &mut state.retired_drag_icons {
@@ -2567,7 +2617,11 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
         let mut state = client.borrow_mut();
 
         if let xdg_activation_token_v1::Event::Done { token } = event {
-            let executor = state.common.borrow().background_executor.clone();
+            let executor = state
+                .common
+                .borrow()
+                .foreground_executor
+                .background_executor();
             let environment = state.graphical_environment.clone();
             match pending_activation {
                 PendingActivation::Uri(uri) => {
@@ -2680,17 +2734,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         return;
                     }
                 };
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &xkb_context,
-                        fd,
-                        size as usize,
-                        XKB_KEYMAP_FORMAT_TEXT_V1,
-                        KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                    .log_err()
-                    .flatten()
-                    .expect("Failed to create keymap")
+                let Some(keymap) = keymap_from_fd(&xkb_context, fd, size as usize).log_err() else {
+                    return;
                 };
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = None;
@@ -2702,11 +2747,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.enter_token = Some(());
-
-                if let Some(window) = state.keyboard_focused_window.clone() {
-                    drop(state);
-                    window.set_focused(true);
-                }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
                 let keyboard_focused_window = get_window(&mut state, &surface.id());
@@ -2739,6 +2779,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     mods_locked,
                     group,
                 ) else {
+                    drop(state);
+                    if let Some(focused_window) = focused_window {
+                        focused_window.set_focused(true);
+                    }
                     return;
                 };
                 state.modifiers = modifiers;
@@ -2751,6 +2795,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 drop(state);
 
                 if let Some(focused_window) = focused_window {
+                    // wl_keyboard.enter is followed by a modifiers snapshot. Activate with
+                    // that state so already-held modifiers aren't mistaken for new presses.
+                    focused_window.set_focused(true);
                     focused_window.handle_input(input);
                 }
 
@@ -2934,6 +2981,39 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     }
 }
 
+fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::Result<xkb::Keymap> {
+    // SAFETY: The compositor doesn't modify the keymap after sending it, and the mapping is
+    // private and read-only.
+    let mapped_keymap = unsafe {
+        memmap2::MmapOptions::new()
+            .len(size)
+            .map_copy_read_only(&File::from(fd))
+    }
+    .context("mapping the keymap")?;
+    let keymap_text = mapped_keymap
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or_default();
+    // SAFETY: The context is valid, and libxkbcommon reads only `keymap_text.len()` bytes of
+    // `keymap_text`, which outlives the call.
+    let keymap = unsafe {
+        xkb::ffi::xkb_keymap_new_from_buffer(
+            context.get_raw_ptr(),
+            keymap_text.as_ptr().cast(),
+            keymap_text.len(),
+            XKB_KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+    };
+    anyhow::ensure!(
+        !keymap.is_null(),
+        "libxkbcommon could not compile the keymap"
+    );
+    // SAFETY: The keymap is non-null, and `Keymap` takes over the one reference that
+    // `xkb_keymap_new_from_buffer` returned.
+    Ok(unsafe { xkb::Keymap::from_raw_ptr(keymap) })
+}
+
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -3075,6 +3155,8 @@ impl WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
+                let stale_effects = state.external_drags.on_pointer_enter();
+                let ended_windows = state.apply_external_drag_effects(self, stale_effects);
                 let position = point(px(surface_x as f32), px(surface_y as f32));
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
@@ -3102,7 +3184,8 @@ impl WaylandClientStatePtr {
                     }
                     let modifiers = state.modifiers;
                     drop(state);
-                    window.set_hovered(true);
+                    dispatch_ended_windows(ended_windows);
+                    window.set_hovered(gpui::PointerHoverChange::Entered(Some(position)));
                     // No Motion follows Enter unless the pointer keeps moving, so synthesize
                     // a MouseMove to establish hover at the entry position.
                     window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
@@ -3110,6 +3193,9 @@ impl WaylandClientStatePtr {
                         pressed_button: None,
                         modifiers,
                     }));
+                } else if !ended_windows.is_empty() {
+                    drop(state);
+                    dispatch_ended_windows(ended_windows);
                 }
             }
             wl_pointer::Event::Leave { .. } => {
@@ -3127,7 +3213,7 @@ impl WaylandClientStatePtr {
 
                     drop(state);
                     focused_window.handle_input(input);
-                    focused_window.set_hovered(false);
+                    focused_window.set_hovered(gpui::PointerHoverChange::Exited);
                 }
             }
             wl_pointer::Event::Motion {
@@ -3180,7 +3266,7 @@ impl WaylandClientStatePtr {
                         modifiers: state.modifiers,
                     };
                     let immediate =
-                        if state.buttons_down.is_empty() && state.external_drag.is_none() {
+                        if state.buttons_down.is_empty() && !state.external_drags.is_active() {
                             state.hover_motion.push(motion);
                             None
                         } else {
@@ -3199,8 +3285,11 @@ impl WaylandClientStatePtr {
             } => {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
+                let mut ended_windows = Vec::new();
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
+                        let stale_effects = state.external_drags.on_pointer_button_pressed(serial);
+                        ended_windows = state.apply_external_drag_effects(self, stale_effects);
                         let focused_surface = state
                             .mouse_focused_window
                             .as_ref()
@@ -3216,6 +3305,11 @@ impl WaylandClientStatePtr {
                         state.buttons_down.remove(&button);
                     }
                     _ => {}
+                }
+                if !ended_windows.is_empty() {
+                    drop(state);
+                    dispatch_ended_windows(ended_windows);
+                    state = client.borrow_mut();
                 }
                 let button = linux_button_to_gpui(button);
                 let Some(button) = button else { return };
@@ -3563,10 +3657,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(offer) = state.drag.resume(generation, offer) else {
                     return;
                 };
-                let own = state
-                    .external_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.token.names(&offer));
+                let own = state.external_drags.own_offer(&offer);
                 let selection = super::drag::accept_offer_with_actions(
                     &offer.inner,
                     serial,
@@ -3725,58 +3816,38 @@ impl Dispatch<wl_data_source::WlDataSource, SourceData> for WaylandClientStatePt
                 source.send(&mime_type, fd, &state.common.borrow().background_executor);
             }
             (DataSourceKind::Drag, event) => {
-                if !state
-                    .external_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.source.id() == data_source.id())
-                {
-                    return;
-                }
-                let phase = match event {
+                let event = match event {
                     wl_data_source::Event::Action { dnd_action } => {
-                        state.external_drag.as_mut().unwrap().action = match dnd_action {
+                        DragSourceEvent::Action(match dnd_action {
                             WEnum::Value(DndAction::Copy) => Some(gpui::NativeDragAction::Copy),
                             WEnum::Value(DndAction::Move) => Some(gpui::NativeDragAction::Move),
                             _ => None,
-                        };
-                        gpui::NativeDragPhase::Action
+                        })
                     }
-                    wl_data_source::Event::DndDropPerformed => gpui::NativeDragPhase::Dropped,
-                    wl_data_source::Event::DndFinished => gpui::NativeDragPhase::Finished,
-                    wl_data_source::Event::Cancelled => gpui::NativeDragPhase::Cancelled,
+                    wl_data_source::Event::DndDropPerformed => DragSourceEvent::DropPerformed,
+                    wl_data_source::Event::DndFinished => DragSourceEvent::Finished,
+                    wl_data_source::Event::Cancelled => DragSourceEvent::Cancelled,
                     _ => return,
                 };
-                if matches!(
-                    phase,
-                    gpui::NativeDragPhase::Dropped | gpui::NativeDragPhase::Finished
-                ) {
-                    let drag = state.external_drag.as_mut().unwrap();
-                    drag.token.dropped = true;
-                    drag.action = super::drag::performed_action(drag.action, &drag.offered);
-                }
-                let drag = state.external_drag.as_ref().unwrap();
-                crate::linux::transfer::notify_drag(
-                    &state.common,
-                    gpui::NativeDragEvent {
-                        source_id: drag.source_id,
-                        action: drag.action,
-                        phase,
-                    },
-                );
-                if matches!(
-                    phase,
-                    gpui::NativeDragPhase::Finished | gpui::NativeDragPhase::Cancelled
-                ) {
-                    let mut drag = state.external_drag.take().unwrap();
-                    state.retire_drag_icon(drag.icon.take());
-                    source
-                        .cancel
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    drag.source.destroy();
-                    drop(state);
-                    drag.window
-                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
-                }
+                let defer_ended = state.drag.offer.is_some()
+                    && state.drag.own
+                    && state
+                        .external_drags
+                        .active_window()
+                        .is_some_and(|active_window| {
+                            state
+                                .drag
+                                .window
+                                .as_ref()
+                                .is_some_and(|drop_window| drop_window.ptr_eq(active_window))
+                        });
+                let effects =
+                    state
+                        .external_drags
+                        .on_source_event(&data_source.id(), event, defer_ended);
+                let ended_windows = state.apply_external_drag_effects(this, effects);
+                drop(state);
+                dispatch_ended_windows(ended_windows);
             }
             _ => {}
         }
@@ -4076,11 +4147,36 @@ mod tests {
         let context = new_xkb_context().expect("xkb context");
         xkb::Keymap::new_from_string(
             &context,
-            compiled.get_as_string(XKB_KEYMAP_FORMAT_TEXT_V1),
-            XKB_KEYMAP_FORMAT_TEXT_V1,
+            compiled.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
             KEYMAP_COMPILE_NO_FLAGS,
         )
         .expect("compositor keymap text should load")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_keymap_up_to_its_nul_terminator() {
+        use std::io::Write as _;
+        let context = new_xkb_context().unwrap();
+        let expected = us_keymap().get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        for trailing_nul_bytes in [0, 1, 3] {
+            // SAFETY: memfd_create returns a new owned descriptor on success.
+            let fd = unsafe { libc::memfd_create(c"gpui-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let mut keymap_file = unsafe { File::from_raw_fd(fd) };
+            keymap_file.write_all(expected.as_bytes()).unwrap();
+            keymap_file
+                .write_all(&[0; 3][..trailing_nul_bytes])
+                .unwrap();
+            let parsed = keymap_from_fd(
+                &context,
+                keymap_file.into(),
+                expected.len() + trailing_nul_bytes,
+            )
+            .unwrap();
+            assert_eq!(parsed.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1), expected);
+        }
     }
 
     #[test]
@@ -4288,6 +4384,12 @@ impl WaylandClientStatePtr {
     }
 }
 
+fn dispatch_ended_windows(windows: Vec<WaylandWindowStatePtr>) {
+    for window in windows {
+        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
+    }
+}
+
 fn dispatch_drag_ended(
     loop_handle: &LoopHandle<'static, ()>,
     pending: Rc<Cell<bool>>,
@@ -4311,7 +4413,10 @@ mod drag_origin_tests {
         use std::cell::Cell;
 
         let window = cx.add_window(|_, _| Empty);
-        let native = cx.test_window(window.into());
+        let native = cx
+            .platform()
+            .window(window.into())
+            .expect("open simulated window");
         native.set_start_external_drag_result(true);
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
         let loop_handle = event_loop.handle();
@@ -4325,13 +4430,13 @@ mod drag_origin_tests {
         native.set_cancel_external_drag_handler({
             let mut live = true;
             let delivered = delivered.clone();
-            let app = super::Rc::downgrade(&cx.app);
+            let app = cx.to_async();
             let pending = pending.clone();
             move |native| {
                 if !std::mem::take(&mut live) {
                     return false;
                 }
-                let mut native = native.clone();
+                let native = native.clone();
                 let delivered = delivered.clone();
                 let app = app.clone();
                 super::dispatch_drag_ended(&loop_handle, pending.clone(), move |input| {
@@ -4341,7 +4446,7 @@ mod drag_origin_tests {
                     ));
                     native.simulate_input(input);
                     assert!(
-                        app.upgrade().unwrap().try_borrow_mut().is_ok(),
+                        app.try_update(|_| ()).is_ok(),
                         "Ended re-entered the input callback while the App was borrowed"
                     );
                     delivered.set(delivered.get() + 1);
@@ -4422,7 +4527,6 @@ mod drag_origin_tests {
             assert!(window.start_keyboard_external_drag(cx));
         })
         .unwrap();
-        let mut native = native;
         native.simulate_input(super::PlatformInput::FileDrop(
             super::FileDropEvent::OwnDragEntered {
                 position: gpui::point(gpui::px(10.), gpui::px(10.)),

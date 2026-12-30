@@ -1,12 +1,44 @@
+mod actions;
+mod async_context;
+#[cfg(feature = "bench-support")]
+mod bench_context;
+mod cell;
+mod context;
+mod drag;
+mod entity_map;
+mod memory;
+use drag::{ActiveDragSession, PlatformOwnedDrag};
+#[cfg(test)]
+mod test_app_context_tests;
+#[cfg(any(test, feature = "test-support"))]
+mod test_context;
+#[cfg(any(test, feature = "test-support"))]
+mod test_input;
+#[cfg(any(test, feature = "test-support"))]
+mod test_rendering;
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+mod visual_test_context;
+
+pub use async_context::*;
+#[cfg(feature = "bench-support")]
+pub use bench_context::{
+    BenchAppContext, BenchPlatform, BenchReport, BenchWindowContext, bench_platform,
+};
+pub use cell::AppAccessError;
+pub(crate) use cell::AppCell;
+pub use context::*;
+pub use drag::{AnyDrag, ExternalDragPayloadSource};
+pub use entity_map::*;
+
 use gpui_scheduler::Instant;
 use std::{
-    any::{TypeId, type_name},
-    cell::{Cell, Ref, RefCell, RefMut},
+    any::{Any, TypeId, type_name},
+    cell::{Cell, RefCell},
     cmp::Reverse,
     collections::VecDeque,
     ffi::OsString,
     marker::PhantomData,
-    mem::{self, DropGuard},
+    mem::DropGuard,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -15,243 +47,169 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use derive_more::{Deref, DerefMut};
+
 use futures::{Future, FutureExt, channel::oneshot, future::LocalBoxFuture};
 use itertools::Itertools;
+#[cfg(any(test, gpui_leak_detection))]
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 
-pub use async_context::*;
-#[cfg(feature = "bench-support")]
-pub use bench_context::{
-    BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
-    MetricReport, bench_platform,
-};
-pub use context::*;
-pub use entity_map::*;
 use gpui_util::{
     ResultExt,
     collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
     debug_panic,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use headless_app_context::*;
 use http_client::{HttpClient, Url};
 use smallvec::SmallVec;
-#[cfg(any(test, feature = "test-support"))]
-pub use test_app::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_context::*;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test_context::*;
 
-#[cfg(any(feature = "inspector", debug_assertions))]
-use crate::InspectorElementRegistry;
 use crate::asset_cache::CachedLoad;
-use crate::subscription::SingleSubscriberSet;
+use crate::file_system::LocalFileSystem;
+use crate::focus::FocusRegistry;
+#[cfg(any(feature = "inspector", debug_assertions))]
+use crate::inspector::InspectorElementRegistry;
+use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
-    Action, ActionBuildError, ActionRegistry, ActivationPolicy, ActivityGuard, Any, AnyView,
-    AnyWindowHandle, AppContext, AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource,
-    BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError, CursorStyle, DispatchPhase,
-    DisplayChanges, DisplayEvent, DisplayId, EventEmitter, ExternalDragPayload, FileDropEvent,
-    FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
-    RenderablePromptHandle, Reservation, SharedString, SubscriberSet, Subscription, SvgRenderer,
+    Action, ActionBuildError, ActionRegistry, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
+    AppLifecyclePhase, Arena, ArenaBox, Asset, AssetSource, BackgroundExecutor, Bounds,
+    ClipboardItem, ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent,
+    DisplayId, EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding,
+    KeyContext, Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions,
+    Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point,
+    PowerMode, Priority, PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render,
+    RenderImage, RenderablePromptHandle, Reservation, SharedString, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
-    ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
-    WindowInvalidator, WindowingRequest,
+    ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout, WindowHandle,
+    WindowId, WindowInvalidator, WindowingRequest,
     colors::{Colors, GlobalColors},
     hash, init_app_menus,
     rest::{self, HeapTrim},
 };
 
-mod async_context;
-#[cfg(feature = "bench-support")]
-mod bench_context;
-mod context;
-mod entity_map;
-#[cfg(any(test, feature = "test-support"))]
-mod headless_app_context;
-mod memory;
-#[cfg(any(test, feature = "test-support"))]
-mod test_app;
-#[cfg(any(test, feature = "test-support"))]
-mod test_context;
-#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-mod visual_test_context;
-
 /// The duration for which native applications wait for futures returned from
 /// [Context::on_app_quit] before fully quitting.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// Temporary(?) wrapper around [`RefCell<App>`] to help us debug any double borrows.
-/// Strongly consider removing after stabilization.
-#[doc(hidden)]
-pub struct AppCell {
-    app: RefCell<App>,
-    borrow_origin: Cell<Option<(&'static std::panic::Location<'static>, &'static str)>>,
+/// Configuration and platform resources for an application. [`Self::run`] or
+/// [`Self::run_embedded`] consumes this configuration to construct the [`App`].
+pub struct Application {
+    platform: Rc<dyn Platform>,
+    foreground_executor: ForegroundExecutor,
+    text_system: Arc<TextSystem>,
+    asset_source: Arc<dyn AssetSource>,
+    image_decoder: Arc<dyn crate::ImageDecoder>,
+    http_client: Arc<dyn HttpClient>,
+    restart_arguments: Vec<OsString>,
+    quit_mode: QuitMode,
+    accessibility_force_disabled: bool,
+    reopen: Cell<Option<Box<dyn FnMut(&mut App)>>>,
 }
-
-struct AppBorrowError {
-    attempted: &'static std::panic::Location<'static>,
-    kind: &'static str,
-    origin: Option<(&'static std::panic::Location<'static>, &'static str)>,
-}
-
-impl std::fmt::Display for AppBorrowError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            attempted,
-            kind,
-            origin,
-        } = self;
-        write!(
-            formatter,
-            "RefCell already borrowed: attempted {kind} App borrow at {attempted}; "
-        )?;
-        match origin {
-            Some((origin, existing_kind)) => write!(
-                formatter,
-                "existing {existing_kind} borrow group began at {origin}"
-            ),
-            None => write!(formatter, "origin unavailable"),
-        }
-    }
-}
-
-impl std::fmt::Debug for AppBorrowError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, formatter)
-    }
-}
-
-impl std::error::Error for AppBorrowError {}
-
-impl AppCell {
-    #[doc(hidden)]
-    #[track_caller]
-    pub fn borrow(&self) -> AppRef<'_> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
-        // Keep the first origin across overlapping shared borrows. The old
-        // origin may remain after release; the next group replaces it.
-        let starts_borrow_group = self.app.try_borrow_mut().is_ok();
-        let attempted = std::panic::Location::caller();
-        let borrow = self
-            .app
-            .try_borrow()
-            .map_err(|_error| AppBorrowError {
-                attempted,
-                kind: "shared",
-                origin: self.borrow_origin.get(),
-            })
-            .unwrap();
-        if starts_borrow_group {
-            self.borrow_origin
-                .set(Some((std::panic::Location::caller(), "shared")));
-        }
-        AppRef(borrow)
-    }
-
-    #[doc(hidden)]
-    #[track_caller]
-    pub fn borrow_mut(&self) -> AppRefMut<'_> {
-        self.try_borrow_mut().unwrap()
-    }
-
-    #[doc(hidden)]
-    #[track_caller]
-    pub fn try_borrow_mut(&self) -> Result<AppRefMut<'_>> {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("borrowed {thread_id:?}");
-        }
-        let borrow = match self.app.try_borrow_mut() {
-            Ok(borrow) => borrow,
-            Err(_error) => {
-                return Err(AppBorrowError {
-                    attempted: std::panic::Location::caller(),
-                    kind: "mutable",
-                    origin: self.borrow_origin.get(),
-                }
-                .into());
-            }
-        };
-        self.borrow_origin
-            .set(Some((std::panic::Location::caller(), "mutable")));
-        Ok(AppRefMut(borrow))
-    }
-}
-
-#[doc(hidden)]
-#[derive(Deref, DerefMut)]
-pub struct AppRef<'a>(Ref<'a, App>);
-
-impl Drop for AppRef<'_> {
-    fn drop(&mut self) {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("dropped borrow from {thread_id:?}");
-        }
-    }
-}
-
-#[doc(hidden)]
-#[derive(Deref, DerefMut)]
-pub struct AppRefMut<'a>(RefMut<'a, App>);
-
-impl Drop for AppRefMut<'_> {
-    fn drop(&mut self) {
-        if option_env!("TRACK_THREAD_BORROWS").is_some() {
-            let thread_id = std::thread::current().id();
-            eprintln!("dropped {thread_id:?}");
-        }
-    }
-}
-
-/// A reference to a GPUI application, typically constructed in the `main` function of your app.
-/// You won't interact with this type much outside of initial configuration and startup.
-pub struct Application(Rc<AppCell>);
 
 /// A strong handle to an [`Application`] started with [`Application::run_embedded`].
 ///
-/// Dropping this handle releases the app, so an embedder must hold it for as long as the
-/// app should run. While held, it is the embedder's entry point back into GPUI each time
-/// the external run loop gives it control.
+/// Keep a handle while driving the external event loop. Request shutdown with
+/// [`App::quit`] and let the platform process it before dropping the last handle.
+/// Dropping a handle only releases its reference; it does not drive the event loop.
+#[derive(Clone)]
 pub struct ApplicationHandle {
-    app: Rc<AppCell>,
+    cell: Rc<AppCell>,
 }
 
 impl ApplicationHandle {
-    /// Invoke `f` with the app context. Must not be called re-entrantly from code that
-    /// is already inside an update; the app state is a `RefCell` and will panic on a
-    /// double borrow.
+    /// Reads the application without beginning an update or flushing effects.
+    /// Panics while waiting for quit futures or during a conflicting update.
+    #[track_caller]
+    pub fn read<R>(&self, f: impl FnOnce(&App) -> R) -> R {
+        self.cell.read(f)
+    }
+
+    /// Reads without flushing effects. Returns an error during shutdown or a conflicting update.
+    #[track_caller]
+    pub fn try_read<R>(&self, read: impl FnOnce(&App) -> R) -> Result<R, AppAccessError> {
+        self.cell.try_read(read)
+    }
+
+    /// Updates the application and flushes synchronous effects before returning.
+    /// Panics while waiting for quit futures or if the application is already borrowed.
+    #[track_caller]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let cx = &mut *self.app.borrow_mut();
-        f(cx)
+        self.cell.update(f)
+    }
+
+    /// Updates and flushes effects, or returns an error without running the closure
+    /// during shutdown or a conflicting borrow.
+    #[track_caller]
+    pub fn try_update<R>(&self, update: impl FnOnce(&mut App) -> R) -> Result<R, AppAccessError> {
+        self.cell.try_update(update)
+    }
+
+    /// Opens a window immediately between turns of the embedded event loop.
+    /// The builder can borrow from the caller. During an update, use
+    /// [`App::open_window`] to queue a request instead.
+    #[track_caller]
+    pub fn open_window<V: Render + 'static>(
+        &self,
+        options: crate::WindowOptions,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> Result<WindowHandle<V>> {
+        self.try_update(|cx| cx.open_window_sync(options, build_root_view))?
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
-    /// app alive remains this handle's job.
+    /// app alive remains this handle's job. Does not borrow [`App`].
     pub fn to_async(&self) -> AsyncApp {
-        self.update(|cx| cx.to_async())
+        self.cell.resources.to_async(Rc::downgrade(&self.cell))
+    }
+
+    /// Returns the app's foreground executor without borrowing [`App`].
+    pub fn foreground_executor(&self) -> &ForegroundExecutor {
+        &self.cell.resources.foreground_executor
+    }
+
+    /// Returns the app's background executor without borrowing [`App`].
+    pub fn background_executor(&self) -> &BackgroundExecutor {
+        &self.cell.resources.background_executor
+    }
+
+    /// Returns the app's text system without borrowing [`App`].
+    pub fn text_system(&self) -> &Arc<TextSystem> {
+        &self.cell.resources.text_system
     }
 }
 
-/// Represents an application before it is fully launched. Once your app is
-/// configured, you'll start the app with `App::run`.
+impl AppContext for ApplicationHandle {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
+    }
+
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
+    }
+}
+
 impl Application {
     /// Builds an app with a caller-provided platform implementation.
     pub fn with_platform(platform: Rc<dyn Platform>) -> Self {
-        Self(App::new_app(
+        let foreground_executor = platform.foreground_executor();
+        assert!(
+            foreground_executor.background_executor().is_main_thread(),
+            "must construct App on main thread"
+        );
+        Self {
+            text_system: Arc::new(TextSystem::new(platform.text_system())),
             platform,
-            Arc::new(()),
-            Arc::new(NullHttpClient),
-        ))
+            foreground_executor,
+            asset_source: Arc::new(()),
+            image_decoder: Arc::new(crate::DefaultImageDecoder),
+            http_client: Arc::new(NullHttpClient),
+            restart_arguments: Vec::new(),
+            quit_mode: QuitMode::default(),
+            accessibility_force_disabled: false,
+            reopen: Cell::new(None),
+        }
     }
 
     /// Builds an app with accessibility (AccessKit) integration forcibly
@@ -264,55 +222,53 @@ impl Application {
     /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview of
     /// the features this disables.
     pub fn new_inaccessible(platform: Rc<dyn Platform>) -> Self {
-        let this = Self::with_platform(platform);
-        this.0.borrow_mut().accessibility_force_disabled = true;
-        this
+        Self {
+            accessibility_force_disabled: true,
+            ..Self::with_platform(platform)
+        }
     }
 
     /// Assigns the source of assets for the application.
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
-        let mut context_lock = self.0.borrow_mut();
-        let asset_source = Arc::new(asset_source);
-        context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer =
-            SvgRenderer::with_text_system(asset_source, context_lock.text_system.clone());
-        drop(context_lock);
+        self.with_shared_assets(Arc::new(asset_source))
+    }
+
+    /// Assigns an already shared source of assets for the application.
+    pub fn with_shared_assets(mut self, asset_source: Arc<dyn AssetSource>) -> Self {
+        self.asset_source = asset_source;
         self
     }
 
     /// Configures arguments to pass when restarting the application.
-    pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
-        self.0.borrow_mut().restart_arguments = arguments;
+    pub fn with_restart_arguments(mut self, arguments: Vec<OsString>) -> Self {
+        self.restart_arguments = arguments;
         self
     }
 
     /// Replaces the raster decoder for resources and in-memory images.
-    pub fn with_image_decoder(self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
-        self.0.borrow_mut().image_decoder = decoder;
+    pub fn with_image_decoder(mut self, decoder: Arc<dyn crate::ImageDecoder>) -> Self {
+        self.image_decoder = decoder;
         self
     }
 
-    /// Prefers these clipboard image representations without filtering other formats.
+    /// Prefers these clipboard image representations without rejecting other formats.
+    /// Pass `decoder.formats()` to prefer the decoder's formats, or choose independently.
     pub fn with_clipboard_image_preferences(self, formats: &[crate::ImageFormat]) -> Self {
-        self.0
-            .borrow()
-            .platform
+        self.platform
             .set_clipboard_image_preferences(crate::ClipboardImagePreferences::new(formats));
         self
     }
 
     /// Sets the HTTP client for the application.
-    pub fn with_http_client(self, http_client: Arc<dyn HttpClient>) -> Self {
-        let mut context_lock = self.0.borrow_mut();
-        context_lock.http_client = http_client;
-        drop(context_lock);
+    pub fn with_http_client(mut self, http_client: Arc<dyn HttpClient>) -> Self {
+        self.http_client = http_client;
         self
     }
 
     /// Configures when the application should automatically quit.
     /// By default, [`QuitMode::Default`] is used.
-    pub fn with_quit_mode(self, mode: QuitMode) -> Self {
-        self.0.borrow_mut().quit_mode = mode;
+    pub fn with_quit_mode(mut self, mode: QuitMode) -> Self {
+        self.quit_mode = mode;
         self
     }
 
@@ -320,10 +276,10 @@ impl Application {
     ///
     /// Defaults to windowed. On Linux, the default environment is the process's own, and the app
     /// starts headless if that names no allowed display server. On macOS, headless means the app
-    /// starts without a Dock icon or menu bar ([`ActivationPolicy::Accessory`]). Has no effect on
+    /// starts without a Dock icon or menu bar ([`crate::ActivationPolicy::Accessory`]). Has no effect on
     /// other platforms.
     pub fn with_windowing(self, request: WindowingRequest) -> Self {
-        self.0.borrow().platform.set_initial_windowing(request);
+        self.platform.set_initial_windowing(request);
         self
     }
 
@@ -336,19 +292,12 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
-        let this = self.0.clone();
-        let platform = self.0.borrow().platform.clone();
-        platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
-        }));
+        let handle = self.run_embedded(on_finish_launching);
 
         #[cfg(target_family = "wasm")]
-        std::mem::forget(self);
+        std::mem::forget(handle);
+        #[cfg(not(target_family = "wasm"))]
+        drop(handle);
     }
 
     /// Start the application for an embedder that drives the run loop itself.
@@ -364,17 +313,23 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
-        let this = self.0.clone();
-        let platform = self.0.borrow().platform.clone();
+        // Declared before `handle` so that a panic in `run` drops it after the app. Windows
+        // left open then still have the display connection their renderers were made with.
+        let platform = self.platform.clone();
+        let handle = ApplicationHandle {
+            cell: App::from_config(self),
+        };
+        let app = handle.clone();
         platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
+            app.update(|cx| {
+                // Some platforms only connect to their display server in `run`.
+                cx.displays_changed();
+                #[cfg(gpui_hot_reload)]
+                crate::hot_reload::init(cx);
+                on_finish_launching(cx);
+            });
         }));
-        ApplicationHandle { app: self.0 }
+        handle
     }
 
     /// Register a handler to be invoked when the platform instructs the application
@@ -383,43 +338,38 @@ impl Application {
     where
         F: 'static + FnMut(Vec<String>),
     {
-        self.0.borrow().platform.on_open_urls(Box::new(callback));
+        self.platform.on_open_urls(Box::new(callback));
         self
     }
 
     /// Invokes a handler when an already-running application is launched.
     /// On macOS, this can occur when the application icon is double-clicked or the app is launched via the dock.
-    pub fn on_reopen<F>(&self, mut callback: F) -> &Self
+    pub fn on_reopen<F>(&self, callback: F) -> &Self
     where
         F: 'static + FnMut(&mut App),
     {
-        let this = Rc::downgrade(&self.0);
-        self.0.borrow_mut().platform.on_reopen(Box::new(move || {
-            if let Some(app) = this.upgrade() {
-                callback(&mut app.borrow_mut());
-            }
-        }));
+        self.reopen.set(Some(Box::new(callback)));
         self
     }
 
     /// Returns a handle to the [`BackgroundExecutor`] associated with this app, which can be used to spawn futures in the background.
     pub fn background_executor(&self) -> BackgroundExecutor {
-        self.0.borrow().background_executor.clone()
+        self.foreground_executor.background_executor()
     }
 
     /// Returns a handle to the [`ForegroundExecutor`] associated with this app, which can be used to spawn futures in the foreground.
     pub fn foreground_executor(&self) -> ForegroundExecutor {
-        self.0.borrow().foreground_executor.clone()
+        self.foreground_executor.clone()
     }
 
     /// Returns a reference to the [`TextSystem`] associated with this app.
     pub fn text_system(&self) -> Arc<TextSystem> {
-        self.0.borrow().text_system.clone()
+        self.text_system.clone()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a bundled helper by name. See [`App::path_for_auxiliary_executable`].
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        self.0.borrow().path_for_auxiliary_executable(name)
+        self.platform.path_for_auxiliary_executable(name)
     }
 }
 
@@ -547,7 +497,8 @@ impl MissingGlyphCallbackSlot {
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
-    /// Use [`QuitMode::Explicit`] on macOS and [`QuitMode::LastWindowClosed`] on other platforms.
+    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux,
+    /// FreeBSD and illumos, and [`QuitMode::Explicit`] on macOS, iOS and the web.
     #[default]
     Default,
     /// Quit automatically when the last window is closed.
@@ -564,16 +515,29 @@ pub enum QuitMode {
 pub enum CursorHideMode {
     /// Never hide the cursor automatically.
     Never,
-    /// Hide on character-producing key presses (typing).
+    /// Hide on character-producing key presses and text input, including IME composition.
     OnTyping,
-    /// Hide on character-producing key presses, *and* when a key binding
+    /// Hide as for [`Self::OnTyping`], *and* when a key binding
     /// resolves to an action that consumes the keystroke.
     #[default]
     OnTypingAndAction,
 }
 
+impl CursorHideMode {
+    pub(crate) fn hides_on_typing(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::OnTyping | Self::OnTypingAndAction => true,
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTab {
     pub id: WindowId,
     pub title: SharedString,
@@ -581,6 +545,7 @@ pub struct SystemWindowTab {
     pub last_active_at: Instant,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTab {
     /// Create a new instance of the window tab.
     pub fn new(title: SharedString, handle: AnyWindowHandle) -> Self {
@@ -594,14 +559,21 @@ impl SystemWindowTab {
 }
 
 /// A controller for managing window tabs.
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTabController {
     visible: Option<bool>,
     tab_groups: FxHashMap<usize, Vec<SystemWindowTab>>,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl Global for SystemWindowTabController {}
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTabController {
     /// Create a new instance of the window tab controller.
     pub fn new() -> Self {
@@ -940,53 +912,23 @@ impl SystemWindowTabController {
     }
 }
 
-pub(crate) enum GpuiMode {
-    #[cfg(any(test, feature = "test-support"))]
-    Test {
-        skip_drawing: bool,
-    },
-    Production,
+#[derive(Clone)]
+struct AppResources {
+    foreground_executor: ForegroundExecutor,
+    background_executor: BackgroundExecutor,
+    text_system: Arc<TextSystem>,
+    // Shutdown drives futures while holding the exclusive application borrow.
+    quitting: Rc<Cell<bool>>,
 }
 
-impl GpuiMode {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test() -> Self {
-        GpuiMode::Test {
-            skip_drawing: false,
-        }
+impl AppResources {
+    fn to_async(&self, app: Weak<AppCell>) -> AsyncApp {
+        AsyncApp::new(
+            app,
+            self.foreground_executor.clone(),
+            self.background_executor.clone(),
+        )
     }
-
-    #[inline]
-    pub(crate) fn skip_drawing(&self) -> bool {
-        match self {
-            #[cfg(any(test, feature = "test-support"))]
-            GpuiMode::Test { skip_drawing } => *skip_drawing,
-            GpuiMode::Production => false,
-        }
-    }
-}
-
-/// Names the active drag, also while a draw has it out of `App::active_drag`.
-struct ActiveDragSession {
-    id: u64,
-    /// The window that the platform dragged files into; `None` for a drag that began in the app.
-    receiving_window: Option<WindowId>,
-}
-
-struct PlatformOwnedDrag {
-    /// The drag that the platform took. Another active drag is not the platform's to drop or end.
-    id: u64,
-    source_window: WindowId,
-    state: PlatformOwnedDragState,
-    // The platform draws the payload's image under the pointer, so the window does not draw the drag view too.
-    image: bool,
-}
-
-enum PlatformOwnedDragState {
-    Suspended(AnyDrag),
-    // A source-window drop consumes `active_drag` before AppKit ends the dragging session, so this
-    // marker can outlive the active drag and is cleaned up by `FileDropEvent::Ended`.
-    RestoredInSourceWindow,
 }
 
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
@@ -996,53 +938,52 @@ pub struct App {
     #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
     pub(crate) dev_state: crate::dev_state::DevState,
     pub(crate) this: Weak<AppCell>,
+    resources: AppResources,
     pub(crate) platform: Rc<dyn Platform>,
-    text_system: Arc<TextSystem>,
+    shutdown_started: bool,
 
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
     active_drag_session: Option<ActiveDragSession>,
     last_drag_id: u64,
     platform_owned_drag: Option<PlatformOwnedDrag>,
-    pub(crate) background_executor: BackgroundExecutor,
-    pub(crate) foreground_executor: ForegroundExecutor,
     #[cfg(feature = "profiler")]
     foreground_journal: crate::profiler::journal::ForegroundJournal,
     #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
     hang_monitor: Option<crate::profiler::hang::HangMonitor>,
     pub(crate) entities: EntityMap,
-    pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
+    new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
-    pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
-    pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
+    window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    focus_handles: FocusRegistry,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
-    pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
-    pub(crate) keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
-    pub(crate) global_action_listeners:
-        TypeIdHashMap<Vec<Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
+    menus: RefCell<Option<Vec<Menu>>>,
+    keyboard_layout: Box<dyn PlatformKeyboardLayout>,
+    keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
+    global_action_listeners: TypeIdHashMap<Vec<Box<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
     pending_effects: VecDeque<Effect>,
 
-    pub(crate) observers: SubscriberSet<EntityId, Handler>,
-    pub(crate) event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
-    pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
-    pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
+    observers: SubscriberSet<EntityId, Handler>,
+    event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
+    keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
+    keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
+    keyboard_layout_observers: SingleSubscriberSet<Handler>,
+    text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
-    pub(crate) thermal_state_observers: SingleSubscriberSet<Handler>,
-    pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
+    thermal_state_observers: SingleSubscriberSet<Handler>,
+    display_observers: SingleSubscriberSet<DisplayHandler>,
     /// The connected displays, as of the platform's last display change
     /// notification.
     displays: FxHashMap<DisplayId, DisplayState>,
-    pub(crate) system_sleep_observers: SingleSubscriberSet<Handler>,
+    system_sleep_observers: SingleSubscriberSet<Handler>,
     pub(crate) system_wake_observers: SingleSubscriberSet<Handler>,
     app_lifecycle_observers: SingleSubscriberSet<AppLifecycleHandler>,
     memory_warning_observers: SingleSubscriberSet<Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
-    pub(crate) quit_observers: SingleSubscriberSet<QuitHandler>,
-    pub(crate) restart_observers: SingleSubscriberSet<Handler>,
-    pub(crate) window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
+    quit_observers: SingleSubscriberSet<QuitHandler>,
+    restart_observers: SingleSubscriberSet<Handler>,
+    window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances (important for tests where multiple Apps run concurrently).
@@ -1060,15 +1001,19 @@ pub struct App {
     heap_trim: HeapTrim,
     #[cfg(any(test, feature = "test-support"))]
     effect_flushes: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    defer_window_maintenance: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    window_maintenance_visits: usize,
 
     // Drop globals last. We need to ensure all tasks owned by entities and
     // callbacks are marked cancelled at this point as this will also shutdown
     // the tokio runtime. As any task attempting to spawn a blocking tokio task,
     // might panic.
-    pub(crate) globals_by_type: TypeIdHashMap<Box<dyn Any>>,
+    globals_by_type: TypeIdHashMap<Box<dyn Any>>,
 
     // assets
-    pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
+    loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
     asset_source: Arc<dyn AssetSource>,
     image_decoder: Arc<dyn crate::ImageDecoder>,
     pub(crate) svg_renderer: SvgRenderer,
@@ -1076,29 +1021,27 @@ pub struct App {
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
-    pub(crate) pending_notifications: FxHashSet<EntityId>,
-    pub(crate) pending_global_notifications: TypeIdHashSet,
-    pub(crate) restart_path: Option<PathBuf>,
-    pub(crate) restart_arguments: Vec<OsString>,
+    pending_notifications: FxHashSet<EntityId>,
+    pending_global_notifications: TypeIdHashSet,
+    restart_path: Option<PathBuf>,
+    restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
-    pub(crate) propagate_event: bool,
+    propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
-    pub(crate) window_invalidators_by_entity:
-        FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
-    pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
-    pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+    tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+    current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_element_registry: InspectorElementRegistry,
     #[cfg(any(test, feature = "test-support", debug_assertions))]
-    pub(crate) name: Option<&'static str>,
+    name: Option<&'static str>,
     pub(crate) text_rendering_mode: Rc<Cell<TextRenderingMode>>,
 
-    pub(crate) window_update_stack: Vec<WindowUpdateEntry>,
-    pub(crate) mode: GpuiMode,
+    window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) cursor_hide_mode: CursorHideMode,
-    pub(crate) reduce_motion: bool,
+    reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1107,7 +1050,6 @@ pub struct App {
     pub(crate) accessibility_force_disabled: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
-    quitting: bool,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1123,52 +1065,56 @@ pub(crate) struct WindowUpdateEntry {
 }
 
 impl App {
-    pub(crate) fn new_app(
-        platform: Rc<dyn Platform>,
-        asset_source: Arc<dyn AssetSource>,
-        http_client: Arc<dyn HttpClient>,
-    ) -> Rc<AppCell> {
-        let background_executor = platform.background_executor();
-        let foreground_executor = platform.foreground_executor();
-        assert!(
-            background_executor.is_main_thread(),
-            "must construct App on main thread"
-        );
+    fn from_config(application: Application) -> Rc<AppCell> {
+        let Application {
+            platform,
+            foreground_executor,
+            text_system,
+            asset_source,
+            image_decoder,
+            http_client,
+            restart_arguments,
+            quit_mode,
+            accessibility_force_disabled,
+            reopen,
+        } = application;
+        let background_executor = foreground_executor.background_executor();
         #[cfg(feature = "profiler")]
         let foreground_journal = crate::profiler::journal::install_foreground_journal();
         let synced_animation_epoch = background_executor.now();
 
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let file_system = Arc::new(LocalFileSystem::new(background_executor.clone()));
+        let resources = AppResources {
+            foreground_executor,
+            background_executor,
+            text_system: text_system.clone(),
+            quitting: Rc::new(Cell::new(false)),
+        };
         let entities = EntityMap::new();
         let keyboard_layout = platform.keyboard_layout();
-        let keyboard_mapper = platform.keyboard_mapper();
+        let keyboard_mapper = keyboard_layout.mapper();
         let power_mode = platform.power_mode();
 
         #[cfg(any(test, gpui_leak_detection))]
         let _ref_counts = entities.ref_counts_drop_handle();
 
-        let app = Rc::new_cyclic(|this| AppCell {
-            borrow_origin: Cell::new(None),
-            app: RefCell::new(App {
+        let app = Rc::new_cyclic(|this| {
+            AppCell::new(App {
                 #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
                 dev_state: Default::default(),
                 this: this.clone(),
                 platform: platform.clone(),
-                text_system: text_system.clone(),
+                shutdown_started: false,
+                resources,
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
-                mode: GpuiMode::Production,
                 actions: Rc::new(ActionRegistry::default()),
                 pending_updates: 0,
                 active_drag: None,
                 active_drag_session: None,
                 last_drag_id: 0,
                 platform_owned_drag: None,
-                image_decoder: Arc::new(crate::DefaultImageDecoder),
-                file_system: Arc::new(crate::file_system::LocalFileSystem::new(
-                    background_executor.clone(),
-                )),
-                background_executor,
-                foreground_executor,
+                image_decoder,
+                file_system,
                 #[cfg(feature = "profiler")]
                 foreground_journal,
                 #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1183,8 +1129,9 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
-                focus_handles: Arc::new(RwLock::new(FocusMap::default())),
+                focus_handles: FocusRegistry::default(),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
+                menus: RefCell::new(None),
                 keyboard_layout,
                 keyboard_mapper,
                 global_action_listeners: Default::default(),
@@ -1213,7 +1160,7 @@ impl App {
                 quit_observers: SingleSubscriberSet::new(),
                 restart_observers: SingleSubscriberSet::new(),
                 restart_path: None,
-                restart_arguments: Vec::new(),
+                restart_arguments,
                 window_closed_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
@@ -1222,13 +1169,12 @@ impl App {
                 inspector_renderer: None,
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
-                quit_mode: QuitMode::default(),
-                quitting: false,
+                quit_mode,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
                 power_mode,
-                accessibility_force_disabled: false,
+                accessibility_force_disabled,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -1241,93 +1187,65 @@ impl App {
                 heap_trim: HeapTrim::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 effect_flushes: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                defer_window_maintenance: false,
+                #[cfg(any(test, feature = "test-support"))]
+                window_maintenance_visits: 0,
 
                 #[cfg(any(test, gpui_leak_detection))]
                 _ref_counts,
-            }),
+            })
         });
 
-        init_app_menus(platform.as_ref(), &app.borrow());
-        SystemWindowTabController::init(&mut app.borrow_mut());
+        app.read(|cx| init_app_menus(platform.as_ref(), cx));
+        #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+        app.update(SystemWindowTabController::init);
         #[cfg(feature = "profiler")]
-        crate::profiler::journal::observe_power(&app.borrow());
+        app.read(crate::profiler::journal::observe_power);
 
-        platform.on_keyboard_layout_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.keyboard_layout = cx.platform.keyboard_layout();
-                    cx.keyboard_mapper = cx.platform.keyboard_mapper();
-                    cx.keyboard_layout_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        if let Some(callback) = reopen.into_inner() {
+            platform.on_reopen(app.callback(callback));
+        }
+
+        platform.on_keyboard_layout_change(app.callback(|cx| {
+            cx.keyboard_layout = cx.platform.keyboard_layout();
+            cx.keyboard_mapper = cx.keyboard_layout.mapper();
+            cx.keyboard_layout_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_text_scale_factor_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.text_scale_factor_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_text_scale_factor_change(app.callback(|cx| {
+            cx.text_scale_factor_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_thermal_state_change(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.thermal_state_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_thermal_state_change(app.callback(|cx| {
+            cx.thermal_state_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_displays_changed(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    app.borrow_mut().displays_changed();
-                }
-            }
+        platform.on_displays_changed(app.callback(App::displays_changed));
+
+        platform.on_system_sleep(app.callback(|cx| {
+            cx.system_sleep_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
-        platform.on_system_sleep(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_sleep_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
-        }));
-
-        platform.on_system_wake(Box::new({
-            let app = Rc::downgrade(&app);
-            move || {
-                if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_wake_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
-                }
-            }
+        platform.on_system_wake(app.callback(|cx| {
+            cx.system_wake_observers
+                .clone()
+                .retain(move |callback| (callback)(cx));
         }));
 
         platform.on_app_lifecycle(Box::new({
             let app = Rc::downgrade(&app);
             move |phase| {
                 if let Some(app) = app.upgrade() {
-                    app.borrow_mut().update(|cx| {
+                    app.update(|cx| {
                         cx.app_lifecycle_observers
                             .clone()
                             .retain(|callback| callback(phase, cx));
@@ -1340,7 +1258,7 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    app.borrow_mut().update(|cx| {
+                    app.update(|cx| {
                         cx.memory_warning_observers
                             .clone()
                             .retain(|callback| callback(cx));
@@ -1354,30 +1272,14 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let power_mode = app.borrow().platform.power_mode();
-                    app.borrow_mut().power_mode = power_mode;
+                    app.update(|cx| cx.power_mode = cx.platform.power_mode());
                 }
             }
         }));
 
         platform.on_quit(Box::new({
             let cx = Rc::downgrade(&app);
-            move || {
-                let Some(cx) = cx.upgrade() else {
-                    return true;
-                };
-                match cx.try_borrow_mut() {
-                    Ok(mut cx) => {
-                        cx.shutdown();
-                        true
-                    }
-                    Err(_) => {
-                        // Quit was requested while the AppCell was borrowed, so we can't shut down synchronously.
-                        // The platform decides how to proceed.
-                        false
-                    }
-                }
-            }
+            move || cx.upgrade().is_none_or(|app| app.try_shutdown())
         }));
 
         app
@@ -1425,12 +1327,16 @@ impl App {
     #[cfg(all(feature = "test-support", not(any(test, gpui_leak_detection))))]
     pub fn assert_no_new_leaks(&self, _snapshot: &LeakDetectorSnapshot) {}
 
-    /// Quit the application gracefully.
+    /// Quit the application gracefully. Repeated calls have no effect.
     ///
     /// Native applications give handlers registered with [`Context::on_app_quit`]
     /// [`SHUTDOWN_TIMEOUT`] to complete. WebAssembly runs them asynchronously as best-effort cleanup
     /// because its event-loop thread cannot block.
     pub fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shutdown_started, true) {
+            return;
+        }
+
         // Requested first so the final hang poll overlaps with the quit
         // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1460,11 +1366,13 @@ impl App {
         self.windows.clear();
         self.window_handles.clear();
         self.flush_effects();
-        self.quitting = true;
+        self.resources.quitting.set(true);
+        let _quitting = DropGuard::new(&self.resources.quitting, |quitting| quitting.set(false));
 
         let futures = futures::future::join_all(futures);
         #[cfg(not(target_family = "wasm"))]
         if self
+            .resources
             .foreground_executor
             .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
             .is_err()
@@ -1472,9 +1380,7 @@ impl App {
             log::error!("timed out waiting on app_will_quit");
         }
         #[cfg(target_family = "wasm")]
-        self.foreground_executor.spawn(futures).detach();
-
-        self.quitting = false;
+        self.resources.foreground_executor.spawn(futures).detach();
     }
 
     /// Get the id of the current keyboard layout
@@ -1607,8 +1513,7 @@ impl App {
                 let Some(Some(window)) = self.windows.get(*window_id) else {
                     return true;
                 };
-                let dispatch_tree = &window.rendered_frame.dispatch_tree;
-                dispatch_tree.view_path_reversed(entity_id).next().is_none()
+                !window.was_view_rendered(entity_id)
             })
     }
 
@@ -1620,12 +1525,12 @@ impl App {
         result
     }
 
-    pub(crate) fn start_update(&mut self) {
+    fn start_update(&mut self) {
         self.pending_updates += 1;
     }
 
     #[inline(never)]
-    pub(crate) fn finish_update(&mut self) {
+    fn finish_update(&mut self) {
         if self.pending_updates == 1 {
             self.flush_effects();
         }
@@ -1787,10 +1692,16 @@ impl App {
         }
     }
 
-    /// How often an update has ended and run its effects, which visits every window.
+    /// How often an update has ended and run its effects.
     #[cfg(any(test, feature = "test-support"))]
     pub fn effect_flushes(&self) -> usize {
         self.effect_flushes
+    }
+
+    /// How many windows have been visited for image cleanup and frame scheduling.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn window_maintenance_visits(&self) -> usize {
+        self.window_maintenance_visits
     }
 
     /// Turns the trims of idle, hidden, and pressured windows on or off, as
@@ -1852,24 +1763,22 @@ impl App {
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
     ) -> Task<anyhow::Result<WindowHandle<V>>> {
-        if self.quitting {
-            return Task::ready(Err(anyhow::anyhow!("app is quitting")));
+        if self.resources.quitting.get() {
+            return Task::ready(Err(AppAccessError::Quitting.into()));
         }
         self.spawn(async move |cx: &mut AsyncApp| {
-            cx.update(|cx| {
-                if cx.quitting {
-                    anyhow::bail!("app is quitting");
-                }
-                cx.open_window_sync(options, build_root_view)
-            })
+            cx.try_update(|cx| cx.open_window_sync(options, build_root_view))?
         })
     }
 
-    pub(crate) fn open_window_sync<V: 'static + Render>(
+    fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
+        if self.resources.quitting.get() {
+            return Err(AppAccessError::Quitting.into());
+        }
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
@@ -1922,16 +1831,19 @@ impl App {
     }
 
     /// Hide the application at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide(&self) {
         self.platform.hide();
     }
 
     /// Hide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide_other_apps(&self) {
         self.platform.hide_other_apps();
     }
 
     /// Unhide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn unhide_other_apps(&self) {
         self.platform.unhide_other_apps();
     }
@@ -2017,6 +1929,14 @@ impl App {
     /// Returns the current thermal state of the system.
     pub fn thermal_state(&self) -> ThermalState {
         self.platform.thermal_state()
+    }
+
+    /// Prevents App Nap-style throttling while the returned guard is held.
+    ///
+    /// This does not prevent idle sleep. For background work, move the guard
+    /// into the task so it stays alive until the task finishes.
+    pub fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        self.platform.prevent_app_nap(reason)
     }
 
     /// Prevents idle sleep while the returned guard is held.
@@ -2106,7 +2026,7 @@ impl App {
         }))
     }
 
-    /// Observes mobile application lifecycle changes. Desktop platforms do not
+    /// Observes OS-managed application lifecycle changes. Desktop platforms do not
     /// emit these events. On iOS these currently describe the single connected
     /// scene, not individual windows.
     ///
@@ -2164,22 +2084,49 @@ impl App {
         self.platform.text_scale_factor()
     }
 
+    /// Reads data from the given clipboard.
+    pub fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.platform.read_clipboard(kind)
+    }
+
+    /// Reads data from the given clipboard, resolving once the contents
+    /// are available.
+    ///
+    /// Prefer this over [`App::read_clipboard`] in code that can await:
+    /// on platforms where clipboard access is asynchronous and
+    /// permission-gated (e.g. web), the synchronous read always returns
+    /// `None` while this method performs a real read.
+    pub fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.platform.read_clipboard_async(kind)
+    }
+
+    /// Writes data to the given clipboard.
+    pub fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.platform.write_clipboard(kind, item)
+    }
+
     /// Reads data from the platform clipboard.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Standard) instead"
+    )]
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_clipboard()
+        self.read_clipboard(ClipboardKind::Standard)
     }
 
     /// Reads data from the platform clipboard, resolving once the contents
     /// are available.
-    ///
-    /// Prefer this over [`App::read_from_clipboard`] in code that can await:
-    /// on platforms where clipboard access is asynchronous and
-    /// permission-gated (e.g. web), the synchronous read always returns
-    /// `None` while this method performs a real read.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard_async(ClipboardKind::Standard) instead"
+    )]
     pub fn read_from_clipboard_async(
         &self,
     ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        self.platform.read_from_clipboard_async()
+        self.read_clipboard_async(ClipboardKind::Standard)
     }
 
     /// Sets the text rendering mode for the application.
@@ -2227,88 +2174,109 @@ impl App {
     }
 
     /// Replaces the platform clipboard with the supplied item.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Standard, item) instead"
+    )]
     pub fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.platform.write_to_clipboard(item)
+        self.write_clipboard(ClipboardKind::Standard, item)
     }
 
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Primary) instead"
+    )]
     pub fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_primary()
+        self.read_clipboard(ClipboardKind::Primary)
     }
 
     /// Reads PRIMARY after acquisition completes, including a pending native prefetch.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard_async(ClipboardKind::Primary) instead"
+    )]
     pub fn read_from_primary_async(
         &self,
     ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        self.platform.read_from_primary_async()
+        self.read_clipboard_async(ClipboardKind::Primary)
     }
 
     /// Writes data to the primary selection buffer.
     /// Only available on Linux.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Primary, item) instead"
+    )]
     pub fn write_to_primary(&self, item: ClipboardItem) {
-        self.platform.write_to_primary(item)
+        self.write_clipboard(ClipboardKind::Primary, item)
     }
 
     /// Reads data from macOS's "Find" pasteboard.
-    ///
-    /// Used to share the current search string between apps.
-    ///
-    /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use read_clipboard(ClipboardKind::Find) instead"
+    )]
     pub fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.platform.read_from_find_pasteboard()
+        self.read_clipboard(ClipboardKind::Find)
     }
 
     /// Writes data to macOS's "Find" pasteboard.
-    ///
-    /// Used to share the current search string between apps.
-    ///
-    /// https://developer.apple.com/documentation/appkit/nspasteboard/name-swift.struct/find
     #[cfg(target_os = "macos")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use write_clipboard(ClipboardKind::Find, item) instead"
+    )]
     pub fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        self.platform.write_to_find_pasteboard(item)
+        self.write_clipboard(ClipboardKind::Find, item)
     }
 
     /// Writes credentials to the platform keychain.
+    ///
+    /// Choose a stable, application-specific key such as `com.example.myapp:github.com`.
+    /// GPUI does not add an application namespace. The key can be visible in the
+    /// system credential manager, so do not include secrets in it.
     pub fn write_credentials(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<()>> {
-        self.platform.write_credentials(url, username, password)
+        self.platform.write_credentials(key, username, password)
     }
 
-    /// Atomically writes credentials unless an item with this URL and username exists.
+    /// Atomically writes credentials unless an item with this key and username exists.
+    /// Choose the key as for [`Self::write_credentials`].
     ///
     /// Returns `true` if written, or `false` if the existing item was left unchanged.
     ///
     /// # Errors
     ///
-    /// Returns an error if Keychain access fails or the platform lacks support.
-    #[cfg(target_os = "macos")]
+    /// Returns an error if the credential store fails or the platform does not
+    /// support atomic creation. Currently supported on macOS and iOS.
     pub fn write_credentials_if_not_exists(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<bool>> {
         self.platform
-            .write_credentials_if_not_exists(url, username, password)
+            .write_credentials_if_not_exists(key, username, password)
     }
 
-    /// Reads credentials from the platform keychain.
-    pub fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        self.platform.read_credentials(url)
+    /// Reads credentials using the key supplied to [`Self::write_credentials`].
+    pub fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        self.platform.read_credentials(key)
     }
 
-    /// Deletes credentials from the platform keychain.
-    pub fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        self.platform.delete_credentials(url)
+    /// Deletes credentials using the key supplied to [`Self::write_credentials`].
+    pub fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        self.platform.delete_credentials(key)
     }
 
     /// Directs the platform's default browser to open the given URL.
@@ -2316,7 +2284,7 @@ impl App {
         self.platform.open_url(url);
     }
 
-    /// Registers the given URL scheme (e.g. `zed` for `zed://` urls) to be
+    /// Registers the given URL scheme (e.g. `myapp` for `myapp://` URLs) to be
     /// opened by the current app.
     ///
     /// On some platforms (e.g. macOS) you may be able to register URL schemes
@@ -2368,7 +2336,7 @@ impl App {
         self.platform
             .on_system_notification_response(Box::new(move |response| {
                 if let Some(app) = this.upgrade() {
-                    callback(response, &mut app.borrow_mut());
+                    app.update(|cx| callback(response, cx));
                 }
             }));
     }
@@ -2392,7 +2360,10 @@ impl App {
         self.platform.platform_info()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a helper executable by filename in the application bundle.
+    ///
+    /// On Windows, Linux and FreeBSD this returns a path beside the running
+    /// executable without checking for existence. Windows adds `.exe` if omitted.
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.platform.path_for_auxiliary_executable(name)
     }
@@ -2470,6 +2441,18 @@ impl App {
         self.image_decoder = decoder;
     }
 
+    /// Disables accessibility for subsequently created test windows.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disable_accessibility(&mut self) {
+        self.accessibility_force_disabled = true;
+    }
+
+    /// Names this application for test diagnostics.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_name(&mut self, name: &'static str) {
+        self.name = Some(name);
+    }
+
     /// Returns the HTTP client for the application.
     pub fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
@@ -2491,10 +2474,11 @@ impl App {
     /// Only has an effect on macOS, where [`Self::request_windowing`] normally sets it. Use this
     /// for an accessory app that shows windows, such as a menu bar utility. It overrides the
     /// policy until the next [`Self::request_windowing`], and the app counts as headless while
-    /// `Accessory`. After switching to [`ActivationPolicy::Regular`], activate the app yourself
+    /// `Accessory`. After switching to [`crate::ActivationPolicy::Regular`], activate the app yourself
     /// with [`Self::activate`]; otherwise its menu bar may not appear until the app is
     /// reactivated.
-    pub fn set_activation_policy(&mut self, policy: ActivationPolicy) {
+    #[cfg(target_os = "macos")]
+    pub fn set_activation_policy(&mut self, policy: crate::ActivationPolicy) {
         self.platform.set_activation_policy(policy);
     }
 
@@ -2571,41 +2555,35 @@ impl App {
                         }
                     }
                 } else {
+                    // Simulated display ticks flush callback effects immediately, then
+                    // do window-wide maintenance once for the whole tick.
                     #[cfg(any(test, feature = "test-support"))]
-                    if matches!(this.mode, GpuiMode::Test { .. }) {
-                        for window in this
-                            .windows
-                            .values()
-                            .filter_map(|window| {
-                                let window = window.as_deref()?;
-                                window.invalidator.is_dirty().then_some(window.handle)
-                            })
-                            .collect::<Vec<_>>()
-                        {
-                            this.update_window(window, |_, window, cx| window.draw(cx))
-                                .unwrap();
-                        }
-                    }
-
-                    if this.pending_effects.is_empty() {
-                        for window in this.windows.values_mut().flatten() {
-                            window.reap_dropped_images();
-                            // The platform already paces retries for a deferred scene.
-                            if window.invalidator.is_dirty()
-                                || window.needs_present.get()
-                                    == crate::window::PendingPresentation::Ready
-                                || !window.next_frame_callbacks.borrow().is_empty()
-                            {
-                                window.platform_window.schedule_frame();
-                            }
-                        }
-
+                    if this.defer_window_maintenance {
                         break;
                     }
+                    this.maintain_windows();
+                    break;
                 }
             }
         }
         self.event_arena.clear();
+    }
+
+    fn maintain_windows(&mut self) {
+        for window in self.windows.values_mut().flatten() {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.window_maintenance_visits += 1;
+            }
+            window.reap_dropped_images();
+            // The platform already paces retries for a deferred scene.
+            if window.invalidator.is_dirty()
+                || window.needs_present.get() == crate::window::PendingPresentation::Ready
+                || !window.next_frame_callbacks.borrow().is_empty()
+            {
+                window.platform_window.schedule_frame();
+            }
+        }
     }
 
     /// Repeatedly called during `flush_effects` to release any entities whose
@@ -2632,12 +2610,7 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        let focus_handles = self.focus_handles.clone();
-        let mut focus_handles = focus_handles.write();
-        let FocusMap {
-            handles,
-            dropped_handles,
-        } = &mut *focus_handles;
+        let dropped_handles = self.focus_handles.reclaim_dropped();
         if dropped_handles.is_empty() {
             return;
         }
@@ -2647,15 +2620,11 @@ impl App {
             .values()
             .filter_map(|window| {
                 let window = window.as_ref()?;
-                dropped_handles
-                    .contains(&window.focus?)
+                window
+                    .has_focus_in(&dropped_handles)
                     .then_some(window.handle)
             })
             .collect::<SmallVec<[_; 1]>>();
-        for handle_id in dropped_handles.drain(..) {
-            handles.remove(handle_id);
-        }
-        drop(focus_handles);
 
         for window_handle in windows {
             window_handle
@@ -2713,22 +2682,29 @@ impl App {
         // Seed the entity's current window from its creation context so
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
-        if let Some(id) = window {
+        if let Some(id) = window.filter(|id| self.windows.contains_key(*id)) {
             self.current_window_by_entity.insert(entity.entity_id(), id);
         }
 
         self.new_entity_observers.clone().retain(&tid, |observer| {
-            if let Some(id) = window {
-                self.update_window_id(id, {
-                    let entity = entity.clone();
-                    |_, window, cx| (observer)(entity, &mut Some(window), cx)
-                })
-                .expect("All windows should be off the stack when flushing effects");
-            } else {
-                (observer)(entity.clone(), &mut None, self)
-            }
+            self.with_creation_window(window, |mut window, cx| {
+                observer(entity.clone(), &mut window, cx)
+            });
             true
         });
+    }
+
+    /// Creation can outlive its window, including between insertion and observer delivery.
+    fn with_creation_window<R>(
+        &mut self,
+        window: Option<WindowId>,
+        update: impl FnOnce(Option<&mut Window>, &mut App) -> R,
+    ) -> R {
+        let Some(id) = window.filter(|id| self.windows.contains_key(*id)) else {
+            return update(None, self);
+        };
+        self.update_window_id(id, |_, window, cx| update(Some(window), cx))
+            .expect("creation window is already being updated")
     }
 
     /// Run `f` against the entity's *current* window — the most recently
@@ -2774,30 +2750,26 @@ impl App {
     /// Creates an `AsyncApp`, which can be cloned and has a static lifetime
     /// so it can be held across `await` points.
     pub fn to_async(&self) -> AsyncApp {
-        AsyncApp {
-            app: self.this.clone(),
-            background_executor: self.background_executor.clone(),
-            foreground_executor: self.foreground_executor.clone(),
-        }
+        self.resources.to_async(self.this.clone())
     }
 
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        &self.resources.background_executor
     }
 
     /// Whether this app runs on the deterministic test scheduler. See
     /// [`BackgroundExecutor::is_test`].
     pub fn is_test(&self) -> bool {
-        self.background_executor.is_test()
+        self.background_executor().is_test()
     }
 
     /// Obtains a reference to the executor, which can be used to spawn futures.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        if self.quitting {
+        if self.resources.quitting.get() {
             panic!("Can't spawn on main thread after on_app_quit")
         };
-        &self.foreground_executor
+        &self.resources.foreground_executor
     }
 
     /// Returns the foreground work journal for this app's foreground thread.
@@ -2857,7 +2829,7 @@ impl App {
     {
         let mut cx = self.prepare_spawn();
 
-        self.foreground_executor
+        self.foreground_executor()
             .spawn(async move { f(&mut cx).await }.boxed_local())
     }
 
@@ -2869,13 +2841,14 @@ impl App {
         AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
         R: 'static,
     {
-        if self.quitting {
+        if self.resources.quitting.get() {
             debug_panic!("Can't spawn on main thread after on_app_quit")
         };
 
         let mut cx = self.to_async();
 
-        self.foreground_executor
+        self.resources
+            .foreground_executor
             .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
     }
 
@@ -2892,9 +2865,16 @@ impl App {
         &self.asset_source
     }
 
+    #[cfg(feature = "bench-support")]
+    fn set_asset_source(&mut self, source: Arc<dyn AssetSource>) {
+        self.svg_renderer =
+            SvgRenderer::with_text_system(source.clone(), self.text_system().clone());
+        self.asset_source = source;
+    }
+
     /// Accessor for the text system.
     pub fn text_system(&self) -> &Arc<TextSystem> {
-        &self.text_system
+        &self.resources.text_system
     }
 
     /// Invokes a callback with grapheme clusters that exhausted font fallback.
@@ -2913,7 +2893,7 @@ impl App {
     ) -> Subscription {
         let registration = self.missing_glyph_callback.replace(Box::new(callback));
 
-        if let Some(mut receiver) = self.text_system.take_missing_glyph_receiver() {
+        if let Some(mut receiver) = self.text_system().take_missing_glyph_receiver() {
             let callback = self.missing_glyph_callback.clone();
             self.spawn(async move |cx| {
                 while let Ok(missing_glyphs) = receiver.recv().await {
@@ -2922,10 +2902,10 @@ impl App {
             })
             .detach();
         }
-        self.text_system.enable_missing_glyph_reporting();
+        self.text_system().enable_missing_glyph_reporting();
 
         let callback = self.missing_glyph_callback.clone();
-        let text_system = self.text_system.clone();
+        let text_system = self.text_system().clone();
         Subscription::new(move || {
             if callback.remove(&registration) {
                 text_system.disable_missing_glyph_reporting();
@@ -2986,11 +2966,16 @@ impl App {
 
     /// Clear all stored globals. Does not notify global observers.
     #[cfg(any(test, feature = "test-support"))]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use a fresh test application or remove individual globals with `App::remove_global`"
+    )]
     pub fn clear_globals(&mut self) {
         self.globals_by_type.drain();
     }
 
-    /// Remove the global of the given type from the app context. Does not notify global observers.
+    /// Removes the global of the given type and schedules its observers to run.
+    /// Panics if the global is not set.
     pub fn remove_global<G: Global>(&mut self) -> G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
@@ -3045,8 +3030,8 @@ impl App {
         self.new_entity_observers.insert(key, value)
     }
 
-    /// Arrange for the given function to be invoked whenever a view of the specified type is created.
-    /// The function will be passed a mutable reference to the view along with an appropriate context.
+    /// Observes entities of the specified type created with `new` or `insert_entity`.
+    /// The insertion window is `None` for app-scoped creation or if it closed before delivery.
     pub fn observe_new<T: 'static>(
         &self,
         on_new: impl 'static + Fn(&mut T, Option<&mut Window>, &mut Context<T>),
@@ -3149,23 +3134,51 @@ impl App {
         self.keymap.clone()
     }
 
-    /// Register a global handler for actions invoked via the keyboard. These handlers are run at
-    /// the end of the bubble phase for actions, and so will only be invoked if there are no other
-    /// handlers or if they called `cx.propagate()`.
-    pub fn on_action<A: Action>(
+    pub(crate) fn dispatch_keystroke_observers(
         &mut self,
-        listener: impl Fn(&A, &mut Self) + 'static,
-    ) -> &mut Self {
-        self.global_action_listeners
-            .entry(TypeId::of::<A>())
-            .or_default()
-            .push(Rc::new(move |action, phase, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let action = action.downcast_ref().unwrap();
-                    listener(action, cx)
-                }
-            }));
-        self
+        keystroke: &Keystroke,
+        input_preference: InputPreference,
+        action: Option<&dyn Action>,
+        context_stack: Vec<KeyContext>,
+        window: &mut Window,
+    ) {
+        self.keystroke_observers.clone().retain(|callback| {
+            callback(
+                &KeystrokeEvent {
+                    keystroke: keystroke.clone(),
+                    input_preference,
+                    action: action.map(|action| action.boxed_clone()),
+                    context_stack: context_stack.clone(),
+                },
+                window,
+                self,
+            )
+        });
+    }
+
+    pub(crate) fn dispatch_keystroke_interceptors(
+        &mut self,
+        keystroke: &Keystroke,
+        input_preference: InputPreference,
+        context_stack: Vec<KeyContext>,
+        window: &mut Window,
+    ) {
+        self.keystroke_interceptors.clone().retain(|callback| {
+            callback(
+                &KeystrokeEvent {
+                    keystroke: keystroke.clone(),
+                    input_preference,
+                    action: None,
+                    context_stack: context_stack.clone(),
+                },
+                window,
+                self,
+            )
+        });
+    }
+
+    pub(crate) fn is_propagating(&self) -> bool {
+        self.propagate_event
     }
 
     /// Event handlers propagate events by default. Call this method to stop dispatching to
@@ -3287,29 +3300,16 @@ impl App {
         }
     }
 
-    /// Checks if the given action is bound in the current context, as defined by the app's current focus,
-    /// the bindings in the element tree, and any global action listeners.
-    pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
-        if let Some(window) = self.active_window()
-            && let Ok(window_action_available) =
-                window.update(self, |_, window, cx| window.is_action_available(action, cx))
-        {
-            return window_action_available;
-        }
-
-        self.global_action_listeners
-            .contains_key(&action.as_any().type_id())
-    }
-
     /// Sets the menu bar for this application. This will replace any existing menu bar.
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
-        self.platform.set_menus(menus, &self.keymap.borrow());
+        self.platform.install_menus(&menus, &self.keymap.borrow());
+        self.menus.replace(Some(menus));
     }
 
-    /// Gets the menu bar for this application.
-    pub fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        self.platform.get_menus()
+    /// Returns the last menu bar passed to [`Self::set_menus`], or `None` if never set.
+    pub fn get_menus(&self) -> Option<Vec<Menu>> {
+        self.menus.borrow().clone()
     }
 
     /// Sets the right click menu for the app icon in the dock
@@ -3318,355 +3318,26 @@ impl App {
     }
 
     /// Performs the action associated with the given dock menu item, only used on Windows for now.
+    #[cfg(target_os = "windows")]
     pub fn perform_dock_menu_action(&self, action: usize) {
         self.platform.perform_dock_menu_action(action);
     }
 
-    /// Adds given path to the bottom of the list of recent paths for the application.
-    /// The list is usually shown on the application icon's context menu in the dock,
-    /// and allows to open the recent files via that context menu.
-    /// If the path is already in the list, it will be moved to the bottom of the list.
+    /// Adds a path to the application's recent documents where supported.
+    /// The operating system controls how the list is ordered and displayed.
     pub fn add_recent_document(&self, path: &Path) {
         self.platform.add_recent_document(path);
     }
 
     /// Updates the jump list with the updated list of recent paths for the application, only used on Windows for now.
     /// Note that this also sets the dock menu on Windows.
+    #[cfg(target_os = "windows")]
     pub fn update_jump_list(
         &self,
         menus: Vec<MenuItem>,
         entries: Vec<SmallVec<[PathBuf; 2]>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         self.platform.update_jump_list(menus, entries)
-    }
-
-    /// Dispatch an action to the currently active window or global action handler
-    /// See [`crate::Action`] for more information on how actions work
-    pub fn dispatch_action(&mut self, action: &dyn Action) {
-        if let Some(active_window) = self.active_window() {
-            active_window
-                .update(self, |_, window, cx| {
-                    window.dispatch_action(action.boxed_clone(), cx)
-                })
-                .log_err();
-        } else {
-            self.dispatch_global_action(action);
-        }
-    }
-
-    fn dispatch_global_action(&mut self, action: &dyn Action) {
-        self.propagate_event = true;
-
-        if let Some(mut global_listeners) = self
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
-        {
-            for listener in &global_listeners {
-                listener(action.as_any(), DispatchPhase::Capture, self);
-                if !self.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                self.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            self.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
-
-        if self.propagate_event
-            && let Some(mut global_listeners) = self
-                .global_action_listeners
-                .remove(&action.as_any().type_id())
-        {
-            for listener in global_listeners.iter().rev() {
-                listener(action.as_any(), DispatchPhase::Bubble, self);
-                if !self.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                self.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            self.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
-    }
-
-    /// Is there currently something being dragged?
-    pub fn has_active_drag(&self) -> bool {
-        self.active_drag.is_some()
-    }
-
-    /// Gets the cursor style of the currently active drag operation.
-    pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
-        self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
-    }
-
-    /// Starts an in-app drag without a pointer gesture; it drops through `on_drop::<T>` like a pointer drag.
-    /// It replaces the active drag. If the platform still drags the old one, that can neither drop nor end the new one.
-    pub fn start_drag<T: 'static, W: Render>(
-        &mut self,
-        value: T,
-        view: Entity<W>,
-        cursor_offset: Point<Pixels>,
-        external_payload: Option<ExternalDragPayloadSource>,
-    ) {
-        self.begin_drag(AnyDrag {
-            view: view.into(),
-            value: Arc::new(value),
-            cursor_offset,
-            cursor_style: None,
-            external_payload_source: external_payload,
-            external_at_start: false,
-        });
-    }
-
-    /// Makes `drag`, which began in the app, the active drag. The platform's drag loses its claim to the slot.
-    pub(crate) fn begin_drag(&mut self, drag: AnyDrag) {
-        self.platform_owned_drag = None;
-        self.activate_drag(drag, None);
-    }
-
-    /// Whether the platform's drag, not another one, is what `event` moves, drops or ends in `window`.
-    /// An entering drag is first given its place: the app's own drag is restored, or the active drag makes way for files.
-    pub(crate) fn admit_file_drop(&mut self, event: &FileDropEvent, window: WindowId) -> bool {
-        match event {
-            FileDropEvent::OwnDragEntered { .. } => {
-                self.platform_drag_restored_in(window)
-                    || self.restore_platform_drag(window)
-                    || self.make_way_for_files()
-            }
-            FileDropEvent::Entered { .. } => self.make_way_for_files(),
-            FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. } => {
-                self.platform_may_drop_in(window)
-            }
-            FileDropEvent::Exited | FileDropEvent::Ended => true,
-        }
-    }
-
-    /// Whether files from the platform may become the active drag. They never replace a drag that began in the app.
-    fn make_way_for_files(&mut self) -> bool {
-        // The platform's own drag left its source window, maybe before that window heard of it.
-        if let Some(source) = self.platform_owned_drag.as_ref().map(|d| d.source_window)
-            && self.platform_drag_restored_in(source)
-            && !self.hand_restored_drag_to_platform(source)
-        {
-            // A draw has the payload out of its slot, so the drag cannot wait for its return and ends here.
-            self.platform_owned_drag = None;
-            self.active_drag_session = None;
-        }
-        self.active_drag_session
-            .as_ref()
-            .is_none_or(|session| session.receiving_window.is_some())
-    }
-
-    /// Makes admitted files that the platform dragged into `window` the active drag.
-    /// They may be this app's own platform drag over another window, so a suspended drag stays with the platform.
-    pub(crate) fn begin_incoming_drag(&mut self, drag: AnyDrag, window: WindowId) {
-        self.activate_drag(drag, Some(window));
-    }
-
-    fn activate_drag(&mut self, drag: AnyDrag, receiving_window: Option<WindowId>) {
-        self.last_drag_id += 1;
-        self.active_drag_session = Some(ActiveDragSession {
-            id: self.last_drag_id,
-            receiving_window,
-        });
-        self.active_drag = Some(drag);
-    }
-
-    /// The ID of the active drag, also while a draw has it out of its slot. No two drags share an ID.
-    pub(crate) fn active_drag_id(&self) -> Option<u64> {
-        self.active_drag_session.as_ref().map(|session| session.id)
-    }
-
-    /// Takes the active drag if it is still the one that `id` names.
-    pub(crate) fn take_active_drag(&mut self, id: Option<u64>) -> Option<AnyDrag> {
-        if self.active_drag_id() != id {
-            return None;
-        }
-        self.active_drag_session = None;
-        self.active_drag.take()
-    }
-
-    /// Stops active drag and clears any related effects.
-    pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        let Some(session) = self.active_drag_session.take() else {
-            return false;
-        };
-        self.active_drag = None;
-        self.platform_owned_drag
-            .take_if(|drag| drag.id == session.id);
-        window.refresh();
-        true
-    }
-
-    pub(crate) fn hand_active_drag_to_platform(
-        &mut self,
-        source_window: WindowId,
-        image: bool,
-    ) -> bool {
-        let Some(id) = self.active_drag_id() else {
-            return false;
-        };
-        let Some(drag) = self.active_drag.take() else {
-            return false;
-        };
-        self.active_drag_session = None;
-        self.platform_owned_drag = Some(PlatformOwnedDrag {
-            id,
-            source_window,
-            state: PlatformOwnedDragState::Suspended(drag),
-            image,
-        });
-        true
-    }
-
-    /// Keeps a platform drag started over its source window restored there, so its drop targets answer at once.
-    pub(crate) fn keep_active_drag_with_platform(
-        &mut self,
-        source_window: WindowId,
-        image: bool,
-    ) -> bool {
-        let Some(id) = self.active_drag_id() else {
-            return false;
-        };
-        self.platform_owned_drag = Some(PlatformOwnedDrag {
-            id,
-            source_window,
-            state: PlatformOwnedDragState::RestoredInSourceWindow,
-            image,
-        });
-        true
-    }
-
-    pub(crate) fn forget_restored_platform_drag(&mut self, source_window: WindowId) {
-        if self.platform_owned_drag.as_ref().is_some_and(|drag| {
-            drag.source_window == source_window
-                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-        }) {
-            self.platform_owned_drag = None;
-        }
-    }
-
-    /// Whether this window's active drag is a platform drag restored in its source window.
-    pub(crate) fn platform_drag_restored_in(&self, window: WindowId) -> bool {
-        self.platform_owned_drag.as_ref().is_some_and(|drag| {
-            drag.source_window == window
-                && self.active_drag_id() == Some(drag.id)
-                && matches!(&drag.state, PlatformOwnedDragState::RestoredInSourceWindow)
-        })
-    }
-
-    /// Whether the platform may move or drop the active drag in `window`: that drag is the platform's own.
-    /// Without an active drag it may not, because the app declined the platform's files or already ended them.
-    fn platform_may_drop_in(&self, window: WindowId) -> bool {
-        self.platform_drag_restored_in(window)
-            || self
-                .active_drag_session
-                .as_ref()
-                .is_some_and(|session| session.receiving_window == Some(window))
-    }
-
-    /// Whether the platform already draws this window's active drag image.
-    pub(crate) fn platform_draws_drag_in(&self, window: WindowId) -> bool {
-        self.platform_drag_restored_in(window)
-            && self
-                .platform_owned_drag
-                .as_ref()
-                .is_some_and(|drag| drag.image)
-    }
-
-    pub(crate) fn restore_platform_drag(&mut self, source_window: WindowId) -> bool {
-        let Some(platform_drag) = self
-            .platform_owned_drag
-            .as_mut()
-            .filter(|drag| drag.source_window == source_window)
-        else {
-            return false;
-        };
-        let state = std::mem::replace(
-            &mut platform_drag.state,
-            PlatformOwnedDragState::RestoredInSourceWindow,
-        );
-        let PlatformOwnedDragState::Suspended(drag) = state else {
-            return false;
-        };
-        self.active_drag_session = Some(ActiveDragSession {
-            id: platform_drag.id,
-            receiving_window: None,
-        });
-        self.active_drag = Some(drag);
-        true
-    }
-
-    pub(crate) fn hand_restored_drag_to_platform(&mut self, source_window: WindowId) -> bool {
-        if !self.platform_drag_restored_in(source_window) {
-            return false;
-        }
-        let image = self.platform_draws_drag_in(source_window);
-        self.hand_active_drag_to_platform(source_window, image)
-    }
-
-    pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        let Some(ended) = self
-            .platform_owned_drag
-            .take_if(|drag| drag.source_window == source_window)
-        else {
-            return false;
-        };
-        self.take_active_drag(Some(ended.id));
-        true
-    }
-
-    /// Forgets the files that the platform dragged into `window`, because they left it or it closes.
-    pub(crate) fn end_incoming_drag(&mut self, window: WindowId) {
-        if self
-            .active_drag_session
-            .take_if(|session| session.receiving_window == Some(window))
-            .is_some()
-        {
-            self.active_drag = None;
-        }
-    }
-
-    /// Calls `f` with the active drag out of its slot, so that `f` can use the app, then puts it back.
-    /// Only the drag that is still active goes back, not one that `f` ended, replaced, or handed to the platform.
-    pub(crate) fn with_active_drag<R>(
-        &mut self,
-        f: impl FnOnce(&AnyDrag, &mut Self) -> R,
-    ) -> Option<R> {
-        let id = self.active_drag_id();
-        let drag = self.active_drag.take()?;
-        let result = f(&drag, self);
-        if self.active_drag_id() == id && self.active_drag.is_none() {
-            self.active_drag = Some(drag);
-        }
-        Some(result)
-    }
-
-    /// Sets the cursor style for the currently active drag operation.
-    pub fn set_active_drag_cursor_style(
-        &mut self,
-        cursor_style: CursorStyle,
-        window: &mut Window,
-    ) -> bool {
-        if let Some(ref mut drag) = self.active_drag {
-            drag.cursor_style = Some(cursor_style);
-            window.refresh();
-            true
-        } else {
-            false
-        }
     }
 
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific
@@ -3747,16 +3418,23 @@ impl App {
     /// for elements rendered within this window.
     #[track_caller]
     pub fn focus_handle(&self) -> FocusHandle {
-        FocusHandle::new(&self.focus_handles)
+        self.focus_handles.allocate()
+    }
+
+    pub(crate) fn focus_handle_for_id(&self, id: FocusId) -> Option<FocusHandle> {
+        self.focus_handles.get(id)
+    }
+
+    pub(crate) fn weak_focus_handle(&self, id: FocusId) -> WeakFocusHandle {
+        self.focus_handles.weak(id)
     }
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
-        let window_invalidators = mem::take(
-            self.window_invalidators_by_entity
-                .entry(entity_id)
-                .or_default(),
-        );
+        let window_invalidators = self
+            .window_invalidators_by_entity
+            .remove(&entity_id)
+            .unwrap_or_default();
 
         // `window_invalidators_by_entity` is monotonic, so an entry alone
         // doesn't mean the window is currently rendering the entity. Filter
@@ -3783,8 +3461,18 @@ impl App {
             }
         }
 
-        self.window_invalidators_by_entity
-            .insert(entity_id, window_invalidators);
+        // Keep an entry only while a window holds one. An empty entry for an entity that was
+        // already released would never be removed.
+        if !window_invalidators.is_empty() {
+            self.window_invalidators_by_entity
+                .insert(entity_id, window_invalidators);
+        }
+    }
+
+    /// Whether `entity_id` has an entry in `window_invalidators_by_entity`.
+    #[cfg(test)]
+    pub(crate) fn has_window_invalidator_entry(&self, entity_id: EntityId) -> bool {
+        self.window_invalidators_by_entity.contains_key(&entity_id)
     }
 
     /// Returns the name for this [`App`].
@@ -3895,7 +3583,7 @@ impl App {
                     let quit_on_empty = match cx.quit_mode {
                         QuitMode::Explicit => false,
                         QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cfg!(not(target_os = "macos")),
+                        QuitMode::Default => cx.platform.quits_after_last_window_by_default(),
                     };
 
                     if quit_on_empty && cx.windows.is_empty() {
@@ -3919,64 +3607,51 @@ impl App {
         entity_type: &str,
         update: &mut dyn FnMut(&mut dyn Any, &mut App),
     ) {
-        self.update(|cx| {
-            let mut lease = cx.entities.lease_erased(handle, entity_type);
-            update(lease.entity.as_deref_mut().unwrap(), cx);
-            cx.entities.end_lease_erased(handle.entity_id, lease);
-        });
+        let mut lease = self.entities.lease_erased(handle, entity_type);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            update(lease.entity.as_deref_mut().unwrap(), self);
+        }));
+        self.entities.end_lease_erased(handle.entity_id, lease);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[inline(never)]
     #[track_caller]
     fn prepare_spawn(&self) -> AsyncApp {
-        if self.quitting {
+        if self.resources.quitting.get() {
             debug_panic!("Can't spawn on main thread after on_app_quit")
         };
         self.to_async()
     }
-}
 
-impl AppContext for App {
-    /// Builds an entity that is owned by the application.
-    ///
-    /// The given function will be invoked with a [`Context`] and must return an object representing the entity. An
-    /// [`Entity`] handle will be returned, which can be used to access the entity in a context.
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.update(|cx| {
-            let slot = cx.entities.reserve();
-            let handle = slot.clone();
-            let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
-
-            cx.push_effect(Effect::EntityCreated {
-                entity: handle.into_any(),
-                tid: TypeId::of::<T>(),
-                window: cx.window_update_stack.last().map(|state| state.window_id),
-            });
-
-            cx.entities.insert(slot, entity)
-        })
-    }
-
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
+    pub(super) fn reserve_entity_slot<T: 'static>(&mut self) -> Reservation<T> {
         Reservation(self.entities.reserve())
     }
 
-    fn insert_entity<T: 'static>(
+    pub(super) fn insert_reserved_entity<T: 'static>(
         &mut self,
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
-        self.update(|cx| {
-            let slot = reservation.0;
-            let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
-            cx.entities.insert(slot, entity)
-        })
+        let slot = reservation.0;
+        let handle = slot.clone();
+        let entity = build_entity(&mut Context::new_context(self, slot.downgrade()));
+
+        self.push_effect(Effect::EntityCreated {
+            entity: handle.into_any(),
+            tid: TypeId::of::<T>(),
+            window: self.window_update_stack.last().map(|state| state.window_id),
+        });
+
+        self.entities.insert(slot, entity)
     }
 
     /// Updates the entity referenced by the given handle. The function is passed a mutable reference to the
     /// entity along with a `Context` for the entity.
     #[inline(always)]
-    fn update_entity<T: 'static, R>(
+    pub(super) fn update_leased_entity<T: 'static, R>(
         &mut self,
         handle: &Entity<T>,
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
@@ -3993,73 +3668,45 @@ impl AppContext for App {
         result.unwrap()
     }
 
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static,
-    {
-        GpuiBorrow::new(handle.clone(), self)
+    #[cfg(feature = "bench-support")]
+    fn window_needs_present(&self, handle: AnyWindowHandle) -> bool {
+        let window = self
+            .windows
+            .get(handle.window_id())
+            .and_then(Option::as_deref)
+            .expect("renderer session window must remain open");
+        window.invalidator.is_dirty() || window.needs_present.get().is_pending()
     }
 
-    #[inline(always)]
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let entity = self.entities.read(handle);
-        read(entity, self)
+    #[cfg(test)]
+    pub(crate) fn clear_accessed_entities(&mut self) {
+        self.entities.clear_accessed();
     }
 
-    fn update_window<T, F>(&mut self, handle: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.update_window_id(handle.id, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        App::with_window(self, entity_id, f)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
+    pub(crate) fn window_root<T: 'static>(&self, window: &WindowHandle<T>) -> Result<Entity<T>> {
         let window = self
             .windows
             .get(window.id)
             .context("window not found")?
             .as_deref()
-            .expect("attempted to read a window that is already on the stack");
+            .context("window is already on the stack")?;
 
-        let root_view = window.root.clone().unwrap();
-        let view = root_view
+        window
+            .root
+            .clone()
+            .context("window has no root view")?
             .downcast::<T>()
-            .map_err(|_| anyhow!("root view's type has changed"))?;
+            .map_err(|_| anyhow!("the type of the window's root view has changed"))
+    }
+}
 
-        Ok(read(view, self))
+impl AppContext for App {
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        read(self)
     }
 
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let g = self.global::<G>();
-        callback(g, self)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -4130,34 +3777,6 @@ impl<G: Global> DerefMut for GlobalLease<G> {
         self.global.downcast_mut().unwrap()
     }
 }
-
-/// Contains state associated with an active drag operation, started by dragging an element
-/// within the window or by dragging into the app from the underlying platform.
-pub struct AnyDrag {
-    /// The view used to render this drag
-    pub view: AnyView,
-
-    /// The value of the dragged item, to be dropped
-    pub value: Arc<dyn Any>,
-
-    /// This is used to render the dragged item in the same place
-    /// on the original element that the drag was initiated
-    pub cursor_offset: Point<Pixels>,
-
-    /// The cursor style to use while dragging
-    pub cursor_style: Option<CursorStyle>,
-
-    /// Resolves the payload offered at promotion (viewport exit, or the first move with `external_at_start`); once per gesture.
-    pub external_payload_source: Option<ExternalDragPayloadSource>,
-
-    /// Offers the payload to the platform at the first drag move, not at viewport exit; one attempt.
-    pub(crate) external_at_start: bool,
-}
-
-/// Lazily resolves the payload handed to the platform when an internal drag is
-/// promoted to a native drag session.
-pub type ExternalDragPayloadSource =
-    Box<dyn FnOnce(&mut Window, &mut App) -> Option<ExternalDragPayload> + 'static>;
 
 /// Contains state associated with a tooltip. You'll only need this struct if you're implementing
 /// tooltip behavior on a custom element. Otherwise, use [Div::tooltip](crate::Interactivity::tooltip).
@@ -4237,9 +3856,9 @@ pub struct GpuiBorrow<'a, T> {
 }
 
 impl<'a, T: 'static> GpuiBorrow<'a, T> {
-    fn new(inner: Entity<T>, app: &'a mut App) -> Self {
+    fn new(inner: &Entity<T>, app: &'a mut App) -> Self {
         app.start_update();
-        let lease = app.entities.lease(&inner);
+        let lease = app.entities.lease(inner);
         Self {
             guard: DropGuard::new((lease, app), |(lease, app)| {
                 app.notify(lease.id);
@@ -4278,6 +3897,7 @@ impl<'a, T: 'static> std::ops::DerefMut for GpuiBorrow<'a, T> {
 
 #[cfg(test)]
 mod test {
+    use crate::{ClipboardItem, ClipboardKind};
     use std::{
         cell::{Cell, RefCell},
         ffi::OsString,
@@ -4289,11 +3909,86 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
-        WindowOptions,
+        AppAccessError, AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph,
+        Render, TestAppContext, Window, WindowOptions,
     };
+    #[cfg(target_os = "macos")]
+    use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
 
+    #[gpui::test]
+    fn reserved_entities_use_the_insertion_window(cx: &mut TestAppContext) {
+        struct Created;
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|app| {
+            let observed = observed.clone();
+            app.observe_new::<Created>(move |_, window, cx| {
+                observed
+                    .borrow_mut()
+                    .push((cx.entity_id(), window.map(|w| w.window_handle())));
+            })
+        });
+        let reservation = first
+            .update(cx, |_, _, cx| cx.reserve_entity::<Created>())
+            .unwrap();
+        let id = reservation.entity_id();
+        assert!(observed.borrow().is_empty());
+        let mut target = second
+            .update(cx, |_, window, cx| window.to_async(cx))
+            .unwrap();
+        let entity = target.insert_entity(reservation, |_| Created);
+        assert_eq!(entity.entity_id(), id);
+        assert_eq!(observed.take(), [(id, Some(second.into()))]);
+        assert_eq!(
+            cx.with_window(id, |window, _| window.window_handle()),
+            Some(second.into())
+        );
+    }
+
+    #[gpui::test]
+    fn nested_async_creation_inherits_the_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let mut target = window
+            .update(cx, |_, window, cx| window.to_async(cx))
+            .unwrap();
+        let parent = target.new(|cx| cx.new(|_| ()));
+        let child_id = parent.read_with(&target, |child, _| child.entity_id());
+        assert_eq!(
+            target.with_window(child_id, |window, _| window.window_handle()),
+            Some(window.into())
+        );
+    }
+
+    #[gpui::test]
+    fn entity_creation_survives_window_close_before_delivery(cx: &mut TestAppContext) {
+        struct Created(u32);
+        let window = cx.add_window(|_, _| Empty);
+        let observed = Rc::new(Cell::new(0));
+        let _subscription = cx.read(|app| {
+            let observed = observed.clone();
+            app.observe_new::<Created>(move |_, window, _| {
+                assert!(window.is_none());
+                observed.set(observed.get() + 1);
+            })
+        });
+        let mut closed = window
+            .update(cx, |_, window, cx| {
+                let target = window.to_async(cx);
+                cx.new(|_| Created(1));
+                window.remove_window();
+                target
+            })
+            .unwrap();
+        assert_eq!(observed.get(), 1);
+        let reservation = closed.reserve_entity();
+        let entity = closed.insert_entity(reservation, |_| Created(2));
+        assert_eq!(observed.get(), 2);
+        assert_eq!(entity.read_with(&closed, |created, _| created.0), 2);
+        assert!(closed.with_window(entity.entity_id(), |_, _| ()).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_follows_platform_grouping(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -4342,6 +4037,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn tab_ids(controller: &SystemWindowTabController, id: WindowId) -> Vec<WindowId> {
         controller
             .tabs(id)
@@ -4351,6 +4047,7 @@ mod test {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_keeps_dragged_order(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -4400,6 +4097,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_add_tab_after_sync_keeps_existing_groups(cx: &mut TestAppContext) {
         let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
@@ -4437,93 +4135,185 @@ mod test {
             .expect("window exists");
     }
 
-    #[gpui::test]
-    async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
-        let async_app = cx.update(|cx| cx.to_async());
-        cx.update(|cx| cx.quitting = true);
-        let app_request =
-            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
-        let async_request =
-            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-        assert_eq!(
-            app_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
-        assert_eq!(
-            async_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test(seeds(0, 584))]
+    fn app_handle_access_during_shutdown(cx: &mut TestAppContext) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let completed = Rc::new(Cell::new(false));
+        let handle = cx.application_handle().clone();
+        let window = cx.add_window(|_, _| Empty);
+        let async_window = window
+            .update(cx, |_, window, app| window.to_async(app))
+            .unwrap();
+        cx.update(|app| {
+            let completed = completed.clone();
+            app.on_app_quit(move |_| {
+                let completed = completed.clone();
+                let handle = handle.clone();
+                let mut async_window = async_window.clone();
+                async move {
+                    let async_app = handle.to_async();
+                    assert!(matches!(
+                        handle.try_read(|_| unreachable!()),
+                        Err(AppAccessError::Quitting)
+                    ));
+                    assert!(matches!(
+                        async_app.try_update(|_| unreachable!()),
+                        Err(AppAccessError::Quitting)
+                    ));
+                    for panic in [
+                        catch_unwind(AssertUnwindSafe(|| handle.read(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| handle.update(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| async_app.read_app(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| async_app.update(|_| ()))),
+                        catch_unwind(AssertUnwindSafe(|| {
+                            async_window
+                                .new::<()>(|_| panic!("shutdown must not run an entity builder"));
+                        })),
+                    ] {
+                        let message = panic.expect_err("app access during shutdown must panic");
+                        assert!(
+                            message
+                                .downcast_ref::<String>()
+                                .unwrap()
+                                .contains("app is quitting")
+                        );
+                    }
+                    let request = async_app
+                        .open_window::<Empty>(WindowOptions::default(), |_, _| {
+                            panic!("shutdown must not run a new window builder")
+                        });
+                    assert!(matches!(
+                        request.await.unwrap_err().downcast_ref(),
+                        Some(AppAccessError::Quitting)
+                    ));
+                    completed.set(true);
+                }
+            })
+            .detach();
+        });
+        cx.quit();
+        cx.run_until_parked();
+        assert!(completed.get());
         assert!(cx.windows().is_empty());
-        cx.update(|cx| cx.quitting = false);
     }
 
     #[gpui::test]
-    async fn open_window_rechecks_quitting_when_request_executes(cx: &mut TestAppContext) {
-        let async_app = cx.update(|cx| cx.to_async());
-        let app_request =
-            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)));
-        let async_request =
-            async_app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-        cx.update(|cx| cx.quitting = true);
-        assert_eq!(
-            app_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
-        assert_eq!(
-            async_request.await.unwrap_err().to_string(),
-            "app is quitting"
-        );
-        assert!(cx.windows().is_empty());
-        cx.update(|cx| cx.quitting = false);
+    async fn app_handle_resources_do_not_borrow_or_keep_the_app_alive(cx: &TestAppContext) {
+        let platform = crate::platform::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform).run_embedded(|_| {});
+        let (weak, text, blocked, pending) = app.update(|cx| {
+            let weak = app.to_async();
+            let foreground = app.foreground_executor().as_ref();
+            let app_foreground = cx.foreground_executor().as_ref();
+            assert_eq!(foreground.session_id(), app_foreground.session_id());
+            assert!(std::sync::Arc::ptr_eq(
+                foreground.scheduler(),
+                app_foreground.scheduler()
+            ));
+            assert!(std::sync::Arc::ptr_eq(
+                app.background_executor().as_ref().scheduler(),
+                cx.background_executor().as_ref().scheduler()
+            ));
+            assert!(std::sync::Arc::ptr_eq(app.text_system(), cx.text_system()));
+            assert!(matches!(
+                weak.try_read(|_| ()),
+                Err(AppAccessError::Borrowed { .. })
+            ));
+            let text = std::sync::Arc::downgrade(app.text_system());
+            let blocked = weak.open_window::<Empty>(WindowOptions::default(), |_, _| {
+                panic!("conflicting borrow must not run a window builder")
+            });
+            let pending = cx.open_window::<Empty>(WindowOptions::default(), |_, _| {
+                panic!("released app must not run a queued window builder")
+            });
+            (weak, text, blocked, pending)
+        });
+        app.try_read(|app| {
+            weak.try_read(|nested| assert!(std::ptr::eq(app, nested)))
+                .unwrap();
+            assert!(matches!(
+                weak.try_update(|_| unreachable!()),
+                Err(AppAccessError::Borrowed { .. })
+            ));
+        })
+        .unwrap();
+        drop(app);
+        assert!(text.upgrade().is_none());
+        assert!(matches!(
+            blocked.await.unwrap_err().downcast_ref(),
+            Some(AppAccessError::Borrowed { .. })
+        ));
+        assert!(matches!(
+            weak.try_read(|_| ()),
+            Err(AppAccessError::Released)
+        ));
+        assert!(matches!(
+            weak.try_update(|_| unreachable!()),
+            Err(AppAccessError::Released)
+        ));
+        let request = weak.open_window::<Empty>(WindowOptions::default(), |_, _| {
+            panic!("released app must not run a new window builder")
+        });
+        for error in [request.await.unwrap_err(), pending.await.unwrap_err()] {
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(AppAccessError::Released)
+            ));
+        }
     }
 
     #[gpui::test]
     fn app_borrow_diagnostics(cx: &mut TestAppContext) {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let app = cx.app.clone();
+        let app = cx.application_handle();
+        let async_app = app.to_async();
         let first_line = line!() + 1;
-        let first = app.borrow();
-        let second = app.borrow();
-        drop(first);
-        assert!(app.try_borrow_mut().is_err());
-        let attempted_line = line!() + 1;
-        let panic = catch_unwind(AssertUnwindSafe(|| drop(app.borrow_mut())));
-        let message = *panic
-            .expect_err("conflicting borrow")
-            .downcast::<String>()
-            .unwrap();
-        assert!(message.contains(&format!(
-            "mutable App borrow at {}:{attempted_line}:",
-            file!()
-        )));
-        assert!(message.contains(&format!(
-            "shared borrow group began at {}:{first_line}:",
-            file!()
-        )));
-        drop(second);
+        app.read(|_| {
+            app.read(|_| {
+                assert!(app.try_update(|_| ()).is_err());
+                let attempted_line = line!() + 1;
+                let panic = catch_unwind(AssertUnwindSafe(|| async_app.update(|_| ())));
+                let message = *panic
+                    .expect_err("conflicting borrow")
+                    .downcast::<String>()
+                    .unwrap();
+                assert!(message.contains(&format!(
+                    "mutable App borrow at {}:{attempted_line}:",
+                    file!()
+                )));
+                assert!(message.contains(&format!(
+                    "shared borrow group began at {}:{first_line}:",
+                    file!()
+                )));
+            });
+        });
 
-        let origin_line = line!() + 2;
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _borrow = app.try_borrow_mut().expect("initial borrow");
-            drop(app.borrow());
-        }));
-        let message = *panic
-            .expect_err("conflicting borrow")
-            .downcast::<String>()
-            .unwrap();
-        assert!(message.contains("attempted shared App borrow"));
-        assert!(message.contains(&format!(
-            "mutable borrow group began at {}:{origin_line}:",
-            file!()
-        )));
+        let origin_line = line!() + 1;
+        app.update(|_| {
+            assert!(app.try_read(|_| ()).is_err());
+            let panic = catch_unwind(AssertUnwindSafe(|| app.read(|_| ())));
+            let message = *panic
+                .expect_err("conflicting borrow")
+                .downcast::<String>()
+                .unwrap();
+            assert!(message.contains("attempted shared App borrow"));
+            assert!(message.contains(&format!(
+                "mutable borrow group began at {}:{origin_line}:",
+                file!()
+            )));
+        });
 
         let next_line = line!() + 1;
-        let _borrow = app.borrow();
-        assert_eq!(
-            app.borrow_origin.get().expect("new origin").0.line(),
-            next_line
-        );
+        app.read(|_| {
+            let error = app.try_update(|_| ()).unwrap_err();
+            assert!(error.to_string().contains(&format!(
+                "shared borrow group began at {}:{next_line}:",
+                file!()
+            )));
+        });
     }
 
     struct RenderCounter(Rc<Cell<usize>>);
@@ -4539,16 +4329,22 @@ mod test {
     fn async_app_refresh_flushes_refresh_effect(cx: &mut TestAppContext) {
         let render_count = Rc::new(Cell::new(0));
 
-        let _window = cx.add_window({
+        let window = cx.add_window({
             let render_count = render_count.clone();
             move |_, _| RenderCounter(render_count)
         });
 
-        cx.run_until_parked();
+        let platform_window = cx.platform().expect_window(window.into());
+        cx.run_frame();
+        cx.run_frame();
+        assert!(!platform_window.frame_scheduled());
         let render_count_before_refresh = render_count.get();
 
         cx.to_async().refresh();
-
+        assert!(platform_window.frame_scheduled());
+        cx.to_async().refresh();
+        assert_eq!(render_count.get(), render_count_before_refresh);
+        cx.run_frame();
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
     }
 
@@ -4642,46 +4438,112 @@ mod test {
         assert_eq!(*observation_count.borrow(), 2);
     }
 
-    #[gpui::test]
-    async fn test_restart_preserves_path_and_arguments(cx: &mut TestAppContext) {
+    #[test]
+    fn test_restart_preserves_path_and_arguments() {
         #[cfg(unix)]
-        let user_data_dir = OsString::from_vec(b"/tmp/zed data/\xff".to_vec());
+        let user_data_dir = OsString::from_vec(b"/tmp/app data/\xff".to_vec());
         #[cfg(not(unix))]
-        let user_data_dir = OsString::from("C:\\zed data");
+        let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
-        let restart_path = PathBuf::from("updated-zed");
-        let _application =
-            super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
-        let restart = cx.expect_restart();
+        let restart_path = PathBuf::from("updated-app");
+        let runtime = crate::test::new_runtime(0);
+        let platform = crate::platform::TestPlatform::new(runtime.scheduler().foreground().into());
+        let app = crate::Application::with_platform(platform.clone())
+            .with_restart_arguments(arguments.clone())
+            .run_embedded(|_| {});
+        let mut restart = platform.expect_restart();
 
-        cx.update(|cx| {
+        app.update(|cx| {
             cx.set_restart_path(restart_path.clone());
             cx.restart();
         });
 
-        let (path, restart_arguments) = restart.await.expect("restart was not requested");
+        let (path, restart_arguments) = restart
+            .try_recv()
+            .unwrap()
+            .expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
         assert_eq!(restart_arguments, arguments);
     }
 
-    #[gpui::test]
-    async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
-        let _application = super::Application(cx.app.clone())
-            .with_restart_arguments(vec![OsString::from("--launch-argument")]);
-        let arguments = vec![OsString::from("zed://open-after-restart")];
-        let restart = cx.expect_restart();
+    #[test]
+    fn test_restart_arguments_can_be_set_after_launch() {
+        let runtime = crate::test::new_runtime(0);
+        let platform = crate::platform::TestPlatform::new(runtime.scheduler().foreground().into());
+        let app = crate::Application::with_platform(platform.clone())
+            .with_restart_arguments(vec![OsString::from("--launch-argument")])
+            .run_embedded(|_| {});
+        let arguments = vec![OsString::from("myapp://open-after-restart")];
+        let mut restart = platform.expect_restart();
 
-        cx.update(|cx| {
+        app.update(|cx| {
             cx.set_restart_arguments(arguments.clone());
             cx.restart();
         });
 
-        let (_, restart_arguments) = restart.await.expect("restart was not requested");
+        let (_, restart_arguments) = restart
+            .try_recv()
+            .unwrap()
+            .expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
         MissingGlyph::new(grapheme.into(), FallbackFontClass::Proportional)
+    }
+
+    #[gpui::test]
+    async fn clipboard_kinds_are_independent(cx: &mut TestAppContext) {
+        let kinds = [
+            ClipboardKind::Standard,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            ClipboardKind::Primary,
+            #[cfg(target_os = "macos")]
+            ClipboardKind::Find,
+        ];
+        let item = |kind: ClipboardKind| ClipboardItem::new_string(format!("{kind:?}"));
+
+        for kind in kinds {
+            assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), None);
+            cx.update(|cx| cx.write_clipboard(kind, item(kind)));
+        }
+        for kind in kinds {
+            assert_eq!(cx.update(|cx| cx.read_clipboard(kind)), Some(item(kind)));
+            let read = cx.update(|cx| cx.read_clipboard_async(kind));
+            assert_eq!(read.await, Ok(Some(item(kind))));
+        }
+    }
+
+    #[gpui::test]
+    #[expect(deprecated, reason = "checks the deprecated clipboard aliases")]
+    async fn deprecated_clipboard_methods_select_their_kind(cx: &mut TestAppContext) {
+        let item = |text: &str| ClipboardItem::new_string(text.into());
+
+        cx.update(|cx| {
+            cx.write_to_clipboard(item("standard"));
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                cx.write_to_primary(item("primary"));
+                assert_eq!(
+                    cx.read_clipboard(ClipboardKind::Primary),
+                    Some(item("primary"))
+                );
+                assert_eq!(cx.read_from_primary(), Some(item("primary")));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                cx.write_to_find_pasteboard(item("find"));
+                assert_eq!(cx.read_clipboard(ClipboardKind::Find), Some(item("find")));
+                assert_eq!(cx.read_from_find_pasteboard(), Some(item("find")));
+            }
+            assert_eq!(
+                cx.read_clipboard(ClipboardKind::Standard),
+                Some(item("standard"))
+            );
+            assert_eq!(cx.read_from_clipboard(), Some(item("standard")));
+        });
+        let read = cx.update(|cx| cx.read_from_clipboard_async());
+        assert_eq!(read.await, Ok(Some(item("standard"))));
     }
 
     #[gpui::test]

@@ -30,15 +30,17 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+mod atlas;
 mod backdrop_blur;
-mod bounds_tree;
 mod color;
 #[cfg(any(debug_assertions, feature = "test-support", feature = "devtools"))]
 mod dev_state;
+mod easing;
 mod element;
 mod elements;
 mod executor;
 mod file_system;
+mod focus;
 mod geometry;
 mod gestures;
 mod global;
@@ -50,8 +52,7 @@ mod key_dispatch;
 mod keymap;
 mod mime;
 pub use mime::*;
-mod path_builder;
-mod path_winding;
+mod path;
 mod platform;
 mod platform_scheduler;
 mod rest;
@@ -62,20 +63,21 @@ mod style;
 mod styled;
 mod subscription;
 mod svg_renderer;
-mod tab_stop;
 mod taffy;
 mod text_system;
+mod transformation;
 #[cfg(test)]
 #[path = "elements/uniform_list_fixed_size_tests.rs"]
 mod uniform_list_fixed_size_tests;
 mod util;
 mod view;
 mod window;
+mod window_context;
 
 #[cfg(feature = "profiler")]
 mod debug_overlay;
 #[cfg(feature = "profiler")]
-pub use debug_overlay::*;
+pub use debug_overlay::DebugFrameOverlayMode;
 
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
@@ -84,6 +86,7 @@ mod hot_reload;
     target_os = "windows",
     target_os = "linux",
     target_os = "freebsd",
+    target_os = "illumos",
     target_family = "wasm",
     feature = "test-support",
     feature = "bench-support"
@@ -103,7 +106,13 @@ pub use seeds::calculate_seeds;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 #[cfg(any(test, feature = "test-support"))]
-pub use test::*;
+pub use test::{
+    Observation, TestBackgroundExecutorExt, TestEntityExt, apply_seed_to_proptest_config, observe,
+    run_test, run_test_once, seed_strategy,
+};
+
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
+pub use test::TestForegroundExecutorExt;
 
 /// Do not touch, here be dragons for use by gpui_macros and such.
 #[doc(hidden)]
@@ -122,66 +131,113 @@ pub mod private {
     target_os = "windows",
     target_os = "linux",
     target_os = "freebsd",
+    target_os = "illumos",
     target_family = "wasm"
 ))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
-pub use action::*;
+pub(crate) use action::ActionRegistry;
+pub use action::{
+    Action, ActionBuildError, NoAction, Unbind, generate_list_of_all_registered_actions,
+    is_no_action, is_unbind,
+};
+#[doc(hidden)]
+pub use action::{MacroActionBuilder, MacroActionData};
 pub use anyhow::Result;
 pub use app::*;
+pub(crate) use arena::*;
 pub use asset_cache::*;
-pub use assets::*;
+pub use assets::{
+    AnyImageCache, AssetSource, BgraImage, DefaultImageDecoder, Image, ImageAssetLoader,
+    ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, ImageDecodeLimits,
+    ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
+    RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
+};
+pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use backdrop_blur::*;
-pub use color::*;
+pub(crate) use color::BackgroundTag;
+pub use color::{
+    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
+    linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
+    solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
+};
+pub use easing::{
+    bounce, ease_in_out, ease_out_quint, heartbeat, linear, pulsating_between, quadratic,
+};
 pub use element::*;
 pub use elements::*;
 pub use executor::*;
+pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
+#[expect(deprecated)]
+pub use geometry::legacy_angles::{Percentage, percentage};
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;
 pub use gpui_macros::{
-    AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
+    Action, AppContext, IntoElement, Render, VisualContext, WindowContext, bench, property_test,
+    register_action, test,
 };
 /// Monotonic time used by GPUI frame and executor clocks.
-pub use gpui_scheduler::Instant;
+pub use gpui_scheduler::{
+    DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
+    LocalExecutor as SchedulerLocalExecutor, Priority, RunnableMeta, Task, ThreadPriority, Timer,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use gpui_scheduler::{TestRuntime, TestScheduler, TestSchedulerConfig};
 pub use gpui_shared_string::*;
 pub use gpui_util::arc_cow::ArcCow;
 pub use image_format::*;
 pub use input::*;
 pub use inspector::*;
 pub use interactive::*;
+pub(crate) use key_dispatch::*;
 pub use keymap::*;
-pub use path_builder::*;
-pub(crate) use path_winding::*;
+pub use path::*;
 pub use platform::*;
 pub use profiler::*;
 pub use refineable::*;
 #[doc(hidden)]
 pub use rest::{HighWater, TrimBuffer, TrimLevel, trim_buffer};
-pub use scene::*;
+pub(crate) use scene::SpriteAnimation;
+pub use scene::{
+    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
+    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
+    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+    quad_depth_scale,
+};
 pub use shared_uri::*;
 pub use spring::*;
-pub use style::*;
+pub use style::{
+    AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
+    GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
+    JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
+    TextStyle, TextStyleRefinement, TextTrim, Visibility, WhiteSpace, combine_highlights,
+};
 pub use styled::*;
-pub use subscription::*;
-pub use svg_renderer::*;
+pub use subscription::Subscription;
+pub use svg_renderer::{
+    ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgFontFamily, SvgRenderer, SvgSize,
+    UNTRUSTED_IMAGE_MAX_BYTES, UNTRUSTED_IMAGE_MAX_EDGE, UNTRUSTED_IMAGE_MAX_PIXELS,
+};
 pub use taffy::{AvailableSpace, LayoutId};
 pub use text_system::*;
+pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
-pub use view::*;
+#[doc(hidden)]
+pub use view::ViewElement;
+pub use view::{AnyView, AnyWeakView, EmptyView, Memo, View, memo};
+#[cfg(debug_assertions)]
+pub use window::DebugBelow;
 pub use window::*;
+pub use window_context::WindowContext;
+#[deprecated(since = "0.4.0", note = "use WindowContext instead")]
+pub use window_context::WindowContext as VisualContext;
 
 #[cfg(not(target_family = "wasm"))]
 pub use pollster::block_on;
 
-pub(crate) use arena::*;
-pub(crate) use platform_scheduler::PlatformScheduler;
-pub(crate) use tab_stop::*;
-
 use std::{any::Any, future::Future};
-
-use key_dispatch::*;
 
 mod seal {
     /// A mechanism for restricting implementations of a trait to only those in GPUI.
@@ -204,16 +260,35 @@ pub struct GroupStyle {
 /// The context trait, allows the different contexts in GPUI to be used
 /// interchangeably for certain operations.
 pub trait AppContext {
+    /// Reads the application without starting an update or flushing effects.
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R;
+
+    /// Runs an update. Synchronous effects flush when the outermost update ends.
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R;
+
+    /// Runs an update in the creation scope shared by [`Self::new`] and
+    /// [`Self::insert_entity`]. Window contexts also scope nested creations.
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update_app(create)
+    }
+
     /// Create a new entity in the app context.
     #[expect(
         clippy::wrong_self_convention,
         reason = "`App::new` is an ubiquitous function for creating entities"
     )]
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T>;
+    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
+        self.update_for_entity_creation(|cx| {
+            let reservation = cx.reserve_entity_slot();
+            cx.insert_reserved_entity(reservation, build_entity)
+        })
+    }
 
-    /// Reserve a slot for a entity to be inserted later.
+    /// Reserve a slot for an entity to be inserted later.
     /// The returned [Reservation] allows you to obtain the [EntityId] for the future entity.
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T>;
+    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
+        self.update_app(App::reserve_entity_slot)
+    }
 
     /// Insert a new entity in the app context based on a [Reservation] previously obtained from [`reserve_entity`].
     ///
@@ -222,9 +297,11 @@ pub trait AppContext {
         &mut self,
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T>;
+    ) -> Entity<T> {
+        self.update_for_entity_creation(|cx| cx.insert_reserved_entity(reservation, build_entity))
+    }
 
-    /// Update a entity in the app context.
+    /// Update an entity in the app context.
     #[track_caller]
     fn update_entity<T, R>(
         &mut self,
@@ -232,23 +309,27 @@ pub trait AppContext {
         update: impl FnOnce(&mut T, &mut Context<T>) -> R,
     ) -> R
     where
-        T: 'static;
+        T: 'static,
+    {
+        self.update_app(|cx| cx.update_leased_entity(handle, update))
+    }
 
-    /// Update a entity in the app context.
-    fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
-    where
-        T: 'static;
-
-    /// Read a entity from the app context.
+    /// Read an entity from the app context.
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
     where
-        T: 'static;
+        T: 'static,
+    {
+        self.read_app(|cx| read(handle.read(cx), cx))
+    }
 
     /// Update a window for the given handle.
     #[track_caller]
     fn update_window<T, F>(&mut self, window: AnyWindowHandle, f: F) -> Result<T>
     where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T;
+        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
+    {
+        self.update_app(|cx| cx.update_window_id(window.window_id(), f))
+    }
 
     /// Run `f` against the entity's *current* window — the most recently
     /// rendered window that referenced the entity. Returns `None` if the
@@ -258,7 +339,9 @@ pub trait AppContext {
         &mut self,
         entity_id: EntityId,
         f: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R>;
+    ) -> Option<R> {
+        self.update_app(|cx| cx.with_window(entity_id, f))
+    }
 
     /// Read a window off of the application context.
     fn read_window<T, R>(
@@ -267,22 +350,31 @@ pub trait AppContext {
         read: impl FnOnce(Entity<T>, &App) -> R,
     ) -> Result<R>
     where
-        T: 'static;
+        T: 'static,
+    {
+        self.read_app(|cx| Ok(read(cx.window_root(window)?, cx)))
+    }
 
     /// Spawn a future on a background thread
     fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
     where
-        R: Send + 'static;
+        R: Send + 'static,
+    {
+        self.read_app(|cx| cx.background_executor().spawn(future))
+    }
 
     /// Read a global from this app context
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
-        G: Global;
+        G: Global,
+    {
+        self.read_app(|cx| callback(cx.global(), cx))
+    }
 }
 
 /// Returned by [Context::reserve_entity] to later be passed to [Context::insert_entity].
 /// Allows you to obtain the [EntityId] for a entity before it is created.
-pub struct Reservation<T>(pub(crate) Slot<T>);
+pub struct Reservation<T>(pub(crate) app::Slot<T>);
 
 impl<T: 'static> Reservation<T> {
     /// Returns the [EntityId] that will be associated with the entity once it is inserted.
@@ -291,49 +383,13 @@ impl<T: 'static> Reservation<T> {
     }
 }
 
-/// This trait is used for the different visual contexts in GPUI that
-/// require a window to be present.
-pub trait VisualContext: AppContext {
-    /// The result type for window operations.
-    type Result<T>;
-
-    /// Returns the handle of the window associated with this context.
-    fn window_handle(&self) -> AnyWindowHandle;
-
-    /// Update a view with the given callback
-    fn update_window_entity<T: 'static, R>(
-        &mut self,
-        entity: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
-    ) -> Self::Result<R>;
-
-    /// Create a new entity, with access to `Window`.
-    fn new_window_entity<T: 'static>(
-        &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Self::Result<Entity<T>>;
-
-    /// Replace the root view of a window with a new view.
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Self::Result<Entity<V>>
-    where
-        V: 'static + Render;
-
-    /// Focus a entity in the window, if it implements the [`Focusable`] trait.
-    fn focus<V>(&mut self, entity: &Entity<V>) -> Self::Result<()>
-    where
-        V: Focusable;
-}
-
 /// A trait for tying together the types of a GPUI entity and the events it can
 /// emit.
 pub trait EventEmitter<E: Any>: 'static {}
 
 /// A helper trait for auto-implementing certain methods on contexts that
 /// can be used interchangeably.
-pub trait BorrowAppContext {
+pub trait GlobalContext {
     /// Set a global value on the context.
     fn set_global<T: Global>(&mut self, global: T);
     /// Updates the global state of the given type.
@@ -346,7 +402,10 @@ pub trait BorrowAppContext {
         G: Global + Default;
 }
 
-impl<C> BorrowAppContext for C
+#[deprecated(since = "0.4.0", note = "use GlobalContext instead")]
+pub use GlobalContext as BorrowAppContext;
+
+impl<C> GlobalContext for C
 where
     C: std::borrow::BorrowMut<App>,
 {

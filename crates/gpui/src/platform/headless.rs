@@ -10,7 +10,7 @@ use crate::{
     FrameRequestSource, GpuSpecs, HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowParams, WindowVisibility,
+    WindowParams, WindowVisibility,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use crate::{DevicePixels, HeadlessRendererFactory, PlatformHeadlessRenderer, TrimLevel};
@@ -105,6 +105,7 @@ impl HeadlessWindows {
                 last_frame: None,
                 on_request_frame: None,
                 on_resize: None,
+                on_moved: None,
             })),
             _lease: self.lease.clone(),
         }))
@@ -130,6 +131,7 @@ struct HeadlessWindowState {
     last_frame: Option<Instant>,
     on_request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     on_resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    on_moved: Option<Box<dyn FnMut()>>,
 }
 
 type CallbackSlot<F> = fn(&mut HeadlessWindowState) -> &mut Option<Box<F>>;
@@ -197,8 +199,8 @@ fn schedule_frame(
 }
 
 impl HeadlessWindow {
-    /// Applies a new size, then reports it outside the current update like a native window.
-    fn change_size(&self, size: Size<Pixels>) {
+    /// Applies new bounds and reports the resize or move outside the current update.
+    fn change_bounds(&self, bounds: Bounds<Pixels>) {
         let previous = {
             let mut state = self.state.borrow_mut();
             let current = match &mut state.window_bounds {
@@ -206,10 +208,19 @@ impl HeadlessWindow {
                 | WindowBounds::Maximized(bounds)
                 | WindowBounds::Fullscreen(bounds) => bounds,
             };
-            std::mem::replace(&mut current.size, size)
+            std::mem::replace(current, bounds)
         };
-        if previous != size {
+        if previous.size != bounds.size {
             self.report_resize();
+        } else if previous.origin != bounds.origin {
+            let state = Rc::downgrade(&self.state);
+            self.foreground_executor
+                .spawn(async move {
+                    if let Some(state) = state.upgrade() {
+                        with_callback(&state, |state| &mut state.on_moved, |callback| callback());
+                    }
+                })
+                .detach();
         }
     }
 
@@ -259,6 +270,21 @@ impl PlatformWindow for HeadlessWindow {
         windows::Win32::Foundation::HWND(std::ptr::null_mut())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn request_decorations(&self, _decorations: crate::WindowDecorations) {}
+
+    crate::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    crate::if_wayland! {
+        fn set_exclusive_zone(&self, _zone: Pixels) {}
+        fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
+        fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.window_bounds().get_bounds()
     }
@@ -279,7 +305,13 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        self.change_size(size);
+        self.change_bounds(Bounds::new(self.bounds().origin, size));
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<crate::DisplayId>) {
+        if !self.is_fullscreen() {
+            self.change_bounds(bounds);
+        }
     }
 
     fn scale_factor(&self) -> f32 {
@@ -410,7 +442,9 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     // No user or window manager acts on a headless window, so nothing drives these callbacks.
-    fn on_moved(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.state.borrow_mut().on_moved = Some(callback);
+    }
 
     fn on_input(&self, _callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
 
@@ -426,7 +460,11 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_close(&self, _callback: Box<dyn FnOnce()>) {}
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    #[cfg(target_os = "windows")]
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+    ) {
     }
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
@@ -480,7 +518,6 @@ mod tests {
         windows
             .open(
                 WindowParams {
-                    bounds: window_bounds.get_bounds(),
                     window_bounds,
                     window_background: WindowBackgroundAppearance::Opaque,
                     window_decorations: WindowDecorations::Server,
@@ -522,7 +559,7 @@ mod tests {
         }));
         let wake = window.frame_waker().unwrap();
 
-        cx.executor().advance_clock(FRAME_INTERVAL * 3);
+        cx.advance_clock(FRAME_INTERVAL * 3);
         assert_eq!(frames.get(), 0, "nothing requested a frame");
 
         window.schedule_frame();
@@ -533,15 +570,15 @@ mod tests {
         wake();
         cx.run_until_parked();
         assert_eq!(frames.get(), 1, "the next frame waits for the interval");
-        cx.executor().advance_clock(FRAME_INTERVAL);
+        cx.advance_clock(FRAME_INTERVAL);
         assert_eq!(frames.get(), 2);
 
-        cx.executor().advance_clock(FRAME_INTERVAL * 3);
+        cx.advance_clock(FRAME_INTERVAL * 3);
         assert_eq!(frames.get(), 2, "an idle window gets no frames");
 
         window.schedule_frame();
         drop(window);
-        cx.executor().advance_clock(FRAME_INTERVAL);
+        cx.advance_clock(FRAME_INTERVAL);
         assert_eq!(frames.get(), 2, "a closed window gets no frames");
     }
 
