@@ -4,10 +4,11 @@ use accesskit::ActionRequest;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::BgraImage;
 use gpui::{
-    AnyWindowHandle, App, AssetSource, Entity, HeadlessAppContext, Pixels,
-    PlatformHeadlessRenderer, PlatformTextSystem, Point, Render, Size, Window, WindowAppearance,
-    WindowId, WindowVisibility, point, px,
+    AnyWindowHandle, App, AppContext as _, AssetSource, Entity, Pixels, PlatformHeadlessRenderer,
+    PlatformTextSystem, Point, Render, Size, TestAppContext, Window, WindowAppearance, WindowId,
+    WindowVisibility, point, px,
 };
+use gpui_platform::ReadbackRenderer;
 use gpui_renderer_wgpu::{HeadlessBackend, WgpuHeadlessRenderer};
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +65,7 @@ pub enum LintScope {
 ///
 /// Everything happens on the calling thread. Dropping a host closes its windows.
 pub struct Host {
-    cx: HeadlessAppContext,
+    cx: TestAppContext,
     backend: HeadlessBackend,
     /// The windows that build accessibility trees, or `None` to let them draw as they would for
     /// a user without assistive technology.
@@ -72,22 +73,39 @@ pub struct Host {
     elapsed: Duration,
 }
 
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.cx.shutdown();
+    }
+}
+
 impl Host {
     /// Makes a host without any windows.
     pub fn new(options: HostOptions) -> Self {
         let backend = options.backend;
         Self {
-            cx: HeadlessAppContext::with_platform(options.text_system, options.assets, move || {
-                Ok(match backend {
-                    HeadlessBackend::Noop => None,
-                    backend => Some(Box::new(WgpuHeadlessRenderer::with_backend(backend)?)
-                        as Box<dyn PlatformHeadlessRenderer>),
+            cx: TestAppContext::builder()
+                .with_text_system(options.text_system)
+                .with_assets(options.assets)
+                .with_renderer_factory(move || {
+                    Ok(match backend {
+                        HeadlessBackend::Noop => None,
+                        backend => Some(Box::new(ReadbackRenderer(Box::new(
+                            WgpuHeadlessRenderer::with_backend(backend)?,
+                        )))
+                            as Box<dyn PlatformHeadlessRenderer>),
+                    })
                 })
-            }),
+                .build(),
             backend,
             inspected: Some(HashSet::new()),
             elapsed: Duration::ZERO,
         }
+    }
+
+    /// Reads application state without flushing effects or drawing.
+    pub fn read<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
     }
 
     /// Changes the app, as its `main` would before its first window, and draws until nothing is
@@ -115,7 +133,7 @@ impl Host {
         size: Size<Pixels>,
         build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> Result<AnyWindowHandle> {
-        let window = self.cx.open_window(size, build)?;
+        let window = self.cx.open_headless_window(size, build)?;
         self.settle()?;
         Ok(window.into())
     }
@@ -157,7 +175,7 @@ impl Host {
         self.cx.run_until_parked();
         for _ in 0..SETTLING_FRAMES {
             self.inspect_new_windows()?;
-            if self.next_frame()? == 0 {
+            if !self.next_frame() {
                 break;
             }
         }
@@ -181,17 +199,19 @@ impl Host {
         Ok(())
     }
 
-    /// Delivers a frame to every window, and returns how many callbacks waited for it.
-    fn next_frame(&mut self) -> Result<usize> {
-        let mut callbacks = 0;
-        for window in self.windows() {
-            // A callback of an earlier window may have closed this one.
-            callbacks += self
-                .read_window(window, |window, cx| window.simulate_next_frame(cx))
-                .unwrap_or(0);
+    /// Delivers one tick to each scheduled window and drains the work it starts.
+    fn next_frame(&mut self) -> bool {
+        let ran = self.cx.run_frame();
+        if ran {
+            self.cx.run_until_parked();
         }
-        self.cx.run_until_parked();
-        Ok(callbacks)
+        ran
+    }
+
+    /// Advances virtual time and drains ready tasks without drawing any frames.
+    pub fn advance_clock(&mut self, duration: Duration) {
+        self.cx.advance_clock(duration);
+        self.elapsed += duration;
     }
 
     /// Moves the clock, drawing 60 frames a second, so that timers fire and animations run.
@@ -200,10 +220,9 @@ impl Host {
         while !left.is_zero() {
             let step = left.min(FRAME);
             left -= step;
-            self.elapsed += step;
-            self.cx.advance_clock(step);
+            self.advance_clock(step);
             self.cx.run_until_parked();
-            self.next_frame()?;
+            self.next_frame();
         }
         // Animated sprites move without a redraw, so the last frame shows them where they were.
         self.cx.update(|cx| cx.refresh_windows());
@@ -238,7 +257,7 @@ impl Host {
     /// Rasterizes the frame that `window` drew last, in device pixels.
     pub fn pixels(&mut self, window: AnyWindowHandle) -> Result<BgraImage> {
         ensure!(self.draws_pixels(), "the noop backend draws no pixels");
-        self.cx.capture_screenshot(window)
+        self.read_window(window, |window, _| window.render_to_image())?
     }
 
     /// Checks the frame that `window` drew last.
@@ -351,7 +370,11 @@ impl Host {
     /// Resizes a window, as the user would. `size` is in logical pixels.
     pub fn resize(&mut self, window: AnyWindowHandle, size: Size<Pixels>) -> Result<()> {
         self.ensure_open(window)?;
-        self.cx.test_window(window).simulate_resize(size);
+        self.cx
+            .platform()
+            .window(window)
+            .expect("open simulated window")
+            .simulate_resize(size);
         self.settle()
     }
 
@@ -359,7 +382,10 @@ impl Host {
     pub fn set_scale_factor(&mut self, window: AnyWindowHandle, scale_factor: f32) -> Result<()> {
         self.ensure_open(window)?;
         self.cx
-            .simulate_window_scale_factor_change(window, scale_factor);
+            .platform()
+            .window(window)
+            .expect("open simulated window")
+            .simulate_scale_factor_change(scale_factor);
         self.settle()
     }
 
@@ -371,7 +397,9 @@ impl Host {
     ) -> Result<()> {
         self.ensure_open(window)?;
         self.cx
-            .test_window(window)
+            .platform()
+            .window(window)
+            .expect("open simulated window")
             .simulate_appearance_change(appearance);
         self.settle()
     }
@@ -384,7 +412,9 @@ impl Host {
     ) -> Result<()> {
         self.ensure_open(window)?;
         self.cx
-            .test_window(window)
+            .platform()
+            .window(window)
+            .expect("open simulated window")
             .simulate_visibility_change(visibility);
         self.settle()
     }
@@ -405,14 +435,15 @@ impl Host {
         tape: &mut FrameTape,
         step: impl FnOnce(&mut Window, &mut App),
     ) -> Result<()> {
-        // A step may draw every window, and each has statistics of its own. This ends no update,
-        // because the end of each one visits all windows again.
-        self.cx
-            .update(|cx| cx.reserve_all_window_frame_statistics());
-        let before = self.read_window(window, |window, _| window.rendered_frame_id())?;
+        // A step can draw every window. Reserve their statistics in the same
+        // update that reads the previous frame ID.
+        let before = self.cx.update(|cx| {
+            cx.reserve_all_window_frame_statistics();
+            window.update(cx, |_, window, _| window.rendered_frame_id())
+        })?;
         let (outcome, allocated) = count_allocs(|| {
             self.read_window(window, step)?;
-            self.cx.run_until_parked();
+            self.cx.run_until_parked_with_frame();
             anyhow::Ok(())
         });
         outcome?;
@@ -480,8 +511,14 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind},
+        rc::Rc,
+    };
+
     use gpui::{
-        AppContext as _, Context, InteractiveElement as _, IntoElement, Role, SharedString,
+        Context, InteractiveElement as _, IntoElement, Role, SharedString,
         StatefulInteractiveElement as _, div, size,
     };
 
@@ -505,6 +542,286 @@ mod tests {
             assets: Arc::new(()),
             backend: HeadlessBackend::Noop,
         })
+    }
+
+    #[test]
+    fn dropping_the_host_awaits_app_shutdown_once() -> Result<()> {
+        let mut completions = Vec::new();
+        for (close_all, quit_first) in [(false, false), (true, false), (false, true)] {
+            let mut host = host();
+            host.open(size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| Label("Main".into()))
+            })?;
+            let finished = Rc::new(Cell::new(0));
+            host.update(|cx| {
+                let finished = finished.clone();
+                cx.on_app_quit(move |cx| {
+                    let timer = cx.background_executor().timer(Duration::from_millis(1));
+                    let finished = finished.clone();
+                    async move {
+                        timer.await;
+                        finished.set(finished.get() + 1);
+                    }
+                })
+                .detach();
+            })?;
+            if close_all {
+                host.close_all()?;
+            }
+            if quit_first {
+                host.update(|cx| cx.quit())?;
+                assert_eq!(finished.get(), 1);
+                // A second shutdown would also close windows opened since the first.
+                let reopened = host
+                    .cx
+                    .open_headless_window(size(px(100.), px(100.)), |_, cx| {
+                        cx.new(|_| Label("Reopened".into()))
+                    })?;
+                let clone = host.cx.clone();
+                drop(host);
+                assert!(clone.platform().window(reopened.into()).is_some());
+            } else {
+                drop(host);
+            }
+            completions.push(finished.get());
+        }
+        assert_eq!(
+            completions,
+            [1, 1, 1],
+            "direct, after close_all, after quit"
+        );
+        Ok(())
+    }
+
+    fn observe_host_shutdown(host: &mut Host) -> Result<Rc<Cell<(usize, usize)>>> {
+        let calls = Rc::new(Cell::new((0, 0)));
+        host.update(|cx| {
+            let calls = calls.clone();
+            cx.on_app_quit(move |cx| {
+                let (started, finished) = calls.get();
+                calls.set((started + 1, finished));
+                let calls = calls.clone();
+                let timer = cx.background_executor().timer(Duration::from_millis(1));
+                async move {
+                    timer.await;
+                    let (started, finished) = calls.get();
+                    calls.set((started, finished + 1));
+                }
+            })
+            .detach();
+        })?;
+        Ok(calls)
+    }
+
+    #[test]
+    fn dropping_the_host_during_read_defers_shutdown() -> Result<()> {
+        let mut host = host();
+        let calls = observe_host_shutdown(&mut host)?;
+        let app = host.read(App::to_async);
+        app.try_read(|_| {
+            app.try_read(|_| {
+                drop(host);
+                assert_eq!(calls.get(), (0, 0));
+            })
+            .unwrap();
+            assert_eq!(calls.get(), (0, 0));
+        })?;
+        assert_eq!(calls.get(), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_host_during_update_defers_shutdown() -> Result<()> {
+        let mut host = host();
+        let calls = observe_host_shutdown(&mut host)?;
+        let app = host.read(App::to_async);
+        app.try_update(|_| {
+            drop(host);
+            assert_eq!(calls.get(), (0, 0));
+        })?;
+        assert_eq!(calls.get(), (1, 1));
+        Ok(())
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test thread waits for a child process proving an unwind cannot abort"
+    )]
+    fn is_shutdown_unwind_child(test: &str, marker: &str) -> Result<bool> {
+        const CHILD: &str = "GPUI_DEVTOOLS_SHUTDOWN_UNWIND_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return Ok(true);
+        }
+
+        // A double panic in Drop would abort the test binary.
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "shutdown child exited with {}\n{}\n{}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(stdout.contains(marker));
+        print!("{stdout}");
+        Ok(false)
+    }
+
+    #[test]
+    fn deferred_shutdown_preserves_the_original_panic() -> Result<()> {
+        if !is_shutdown_unwind_child(
+            "host::tests::deferred_shutdown_preserves_the_original_panic",
+            "primary preserved",
+        )? {
+            return Ok(());
+        }
+
+        let mut h = host();
+        let scheduler = Arc::downgrade(h.cx.scheduler());
+        let handle = h.cx.application_handle().clone();
+        let snapshot = h.read(App::leak_detector_snapshot);
+        let observed = Rc::new(Cell::new(None));
+        let entity = h.update(|cx| {
+            let observed = observed.clone();
+            cx.new(|cx| {
+                cx.on_app_quit(move |value, _| {
+                    observed.set(Some(*value));
+                    async {}
+                })
+                .detach();
+                0
+            })
+        })?;
+        let calls = observe_host_shutdown(&mut h)?;
+        let app = h.read(App::to_async);
+        let retained = &entity;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            app.try_update(|cx| {
+                retained.update(cx, |value, _| {
+                    *value = 7;
+                    drop(h);
+                    panic!("primary");
+                });
+            })
+        }))
+        .expect_err("the entity update panicked");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"primary"));
+        assert_eq!(observed.get(), Some(7));
+        assert_eq!(calls.get(), (1, 1));
+        drop(entity);
+        handle.read(|app| app.assert_no_new_leaks(&snapshot));
+        drop(app);
+        drop(handle);
+        assert!(scheduler.upgrade().is_none());
+        println!("primary preserved; entity restored; cleanup completed once; runtime released");
+
+        let mut h = host();
+        h.update(|cx| {
+            cx.on_app_quit(|_| async { panic!("secondary") }).detach();
+        })?;
+        let app = h.read(App::to_async);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            app.try_update(|_| {
+                drop(h);
+                panic!("primary");
+            })
+        }))
+        .expect_err("the app update panicked");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"primary"));
+        println!("primary preserved after a quit observer panicked");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_shutdown_propagates_observer_panic_on_normal_return() -> Result<()> {
+        let mut h = host();
+        h.update(|cx| {
+            cx.on_app_quit(|_| async { panic!("observer") }).detach();
+        })?;
+        let app = h.read(App::to_async);
+        let panic = catch_unwind(AssertUnwindSafe(|| app.try_update(|_| drop(h))))
+            .expect_err("the quit observer panic must propagate");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"observer"));
+        Ok(())
+    }
+
+    fn host_with_panicking_quit_observer() -> Result<(Host, Rc<Cell<bool>>)> {
+        let mut host = host();
+        let called = Rc::new(Cell::new(false));
+        let observed = called.clone();
+        host.update(|cx| {
+            cx.on_app_quit(move |_| -> std::future::Ready<()> {
+                observed.set(true);
+                panic!("secondary");
+            })
+            .detach();
+        })?;
+        Ok((host, called))
+    }
+
+    #[test]
+    fn immediate_shutdown_preserves_the_original_panic() -> Result<()> {
+        let marker = "primary preserved after immediate shutdown observer panicked";
+        if !is_shutdown_unwind_child(
+            "host::tests::immediate_shutdown_preserves_the_original_panic",
+            marker,
+        )? {
+            return Ok(());
+        }
+
+        let (host, observer_called) = host_with_panicking_quit_observer()?;
+        let scheduler = Arc::downgrade(host.cx.scheduler());
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _host = host;
+            panic!("primary");
+        }))
+        .expect_err("the host scope panicked");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"primary"));
+        assert!(observer_called.get());
+        assert!(scheduler.upgrade().is_none());
+        println!("{marker}");
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_shutdown_propagates_observer_panic_on_normal_return() -> Result<()> {
+        let (host, observer_called) = host_with_panicking_quit_observer()?;
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(host)))
+            .expect_err("the quit observer panic must propagate");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"secondary"));
+        assert!(observer_called.get());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_host_after_direct_shutdown_preserves_reopened_windows() -> Result<()> {
+        let mut host = host();
+        host.open(size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| Label("Main".into()))
+        })?;
+        let calls = observe_host_shutdown(&mut host)?;
+        host.update(App::shutdown)?;
+        assert_eq!(calls.get(), (1, 1));
+
+        let reopened = host
+            .cx
+            .open_headless_window(size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| Label("Reopened".into()))
+            })?;
+        let clone = host.cx.clone();
+        drop(host);
+        assert!(clone.platform().window(reopened.into()).is_some());
+
+        clone.update(|cx| cx.quit());
+        clone.run_until_parked();
+        assert!(clone.platform().window(reopened.into()).is_some());
+        assert_eq!(calls.get(), (1, 1));
+        Ok(())
     }
 
     #[test]

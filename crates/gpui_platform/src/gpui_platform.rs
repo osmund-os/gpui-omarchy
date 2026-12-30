@@ -10,7 +10,9 @@ use std::rc::Rc;
 
 /// Returns a background executor for the current platform.
 pub fn background_executor() -> gpui::BackgroundExecutor {
-    current_platform(true).background_executor()
+    current_platform(true)
+        .foreground_executor()
+        .background_executor()
 }
 
 pub fn application() -> gpui::Application {
@@ -208,6 +210,37 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
     }
 }
 
+/// Lets display ticks build scenes while rasterizing only on pixel readback.
+#[cfg(feature = "headless-renderer")]
+pub struct ReadbackRenderer(pub Box<dyn gpui::PlatformHeadlessRenderer>);
+
+#[cfg(feature = "headless-renderer")]
+impl gpui::PlatformHeadlessRenderer for ReadbackRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &gpui::Scene,
+        size: gpui::Size<gpui::DevicePixels>,
+    ) -> anyhow::Result<gpui::BgraImage> {
+        self.0.render_scene_to_image(scene, size)
+    }
+
+    fn render_scene(
+        &mut self,
+        _scene: &gpui::Scene,
+        _size: gpui::Size<gpui::DevicePixels>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
+        self.0.sprite_atlas()
+    }
+
+    fn trim_memory(&mut self, level: gpui::TrimLevel) {
+        self.0.trim_memory(level);
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -230,7 +263,7 @@ mod tests {
         let task_ran = Rc::new(RefCell::new(false));
 
         // Spawn a foreground task via the App's spawn method
-        // This should use our TestDispatcher, not the MacDispatcher
+        // This should use the deterministic scheduler
         {
             let task_ran = task_ran.clone();
             cx.update(|cx| {
