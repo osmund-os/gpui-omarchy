@@ -1259,6 +1259,7 @@ struct MonochromeSprite {
     Bounds content_mask;
     Hsla color;
     TransformationMatrix transformation;
+    float4 edge_fade;
 };
 
 struct MonochromeSpriteFragmentInput {
@@ -1266,9 +1267,21 @@ struct MonochromeSpriteFragmentInput {
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
     float4 clip_distance: SV_ClipDistance;
+    nointerpolation float4 edge_fade: TEXCOORD0;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
+
+float text_edge_coverage(float x, float4 edges) {
+    float coverage = 1.0f;
+    if (edges.z > 0.0f) {
+        coverage = saturate((x - edges.x) / edges.z);
+    }
+    if (edges.w > 0.0f) {
+        coverage = min(coverage, saturate((edges.y - x) / edges.w));
+    }
+    return coverage;
+}
 
 MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
@@ -1285,6 +1298,7 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
     output.tile_position = tile_position;
     output.color = color;
     output.clip_distance = clip_distance;
+    output.edge_fade = sprite.edge_fade;
     return output;
 }
 
@@ -1341,6 +1355,9 @@ float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float e
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    if (input.edge_fade.z > 0.0f || input.edge_fade.w > 0.0f) {
+        alpha_corrected *= text_edge_coverage(input.position.x, input.edge_fade);
+    }
     return float4(input.color.rgb, input.color.a * alpha_corrected);
 }
 
@@ -1354,10 +1371,14 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
         sample = sample.bgr;
     }
     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float3 coverage = input.color.a * alpha_corrected;
+    if (input.edge_fade.z > 0.0f || input.edge_fade.w > 0.0f) {
+        coverage *= text_edge_coverage(input.position.x, input.edge_fade);
+    }
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    output.alpha = float4(coverage, 1.0f);
     return output;
 }
 
