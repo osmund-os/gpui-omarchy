@@ -112,7 +112,7 @@ impl CpuRenderer {
         let items = &self.plan.items;
         let rows = stride * BAND as usize;
         let mut bands = pixels.chunks_mut(rows).enumerate();
-        let mut work = areas.into_iter().filter_map(|area| {
+        let work = areas.into_iter().filter_map(|area| {
             let (_, pixels) = bands.find(|(at, _)| *at == (area.top / BAND) as usize)?;
             let top = area.top;
             Some((
