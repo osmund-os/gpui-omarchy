@@ -15,6 +15,7 @@ mod presentation;
 mod scroll;
 mod seat_events;
 mod serial;
+mod software;
 mod touch;
 mod touch_events;
 mod window;
@@ -23,6 +24,7 @@ mod window;
 pub mod layer_shell;
 
 pub(crate) use client::*;
+pub(crate) use software::skips_gpu;
 
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 

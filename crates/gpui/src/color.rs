@@ -910,7 +910,58 @@ impl LinearColorStop {
     }
 }
 
+/// What a [`Background`] paints, for a renderer that doesn't hand it to a shader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundPaint {
+    /// One color.
+    Solid(Hsla),
+    /// A CSS gradient line at this angle, in degrees.
+    LinearGradient {
+        /// 0 points up and angles grow clockwise.
+        angle: f32,
+        /// Where the stops are mixed.
+        color_space: ColorSpace,
+        /// Its two ends.
+        stops: [LinearColorStop; 2],
+    },
+    /// Diagonal stripes, their width and interval packed as [`pattern_slash`] does.
+    PatternSlash {
+        /// The stripes' color.
+        color: Hsla,
+        /// Width and interval.
+        packed: f32,
+    },
+    /// Alternating squares.
+    Checkerboard {
+        /// The filled squares' color.
+        color: Hsla,
+        /// A square's side.
+        size: f32,
+    },
+}
+
 impl Background {
+    /// What this background paints.
+    pub fn paint(&self) -> BackgroundPaint {
+        let parameter = self.gradient_angle_or_pattern_height;
+        match self.tag {
+            BackgroundTag::Solid => BackgroundPaint::Solid(self.solid),
+            BackgroundTag::LinearGradient => BackgroundPaint::LinearGradient {
+                angle: parameter,
+                color_space: self.color_space,
+                stops: self.colors,
+            },
+            BackgroundTag::PatternSlash => BackgroundPaint::PatternSlash {
+                color: self.solid,
+                packed: parameter,
+            },
+            BackgroundTag::Checkerboard => BackgroundPaint::Checkerboard {
+                color: self.solid,
+                size: parameter,
+            },
+        }
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {

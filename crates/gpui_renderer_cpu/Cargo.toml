@@ -1,0 +1,30 @@
+[package]
+name = "gpui_renderer_cpu"
+version = "0.3.0"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "Draws GPUI scenes on the processor, for machines without a GPU driver"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+headless-renderer = ["gpui/headless-renderer"]
+
+[dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_util.workspace = true
+
+[dev-dependencies]
+gpui = { path = "../gpui", default-features = false, package = "gpui", features = ["headless-renderer", "test-support"] }
+gpui_renderer_wgpu = { workspace = true, features = ["headless-renderer"] }
+
+[[example]]
+name = "scroll"
+required-features = ["headless-renderer"]

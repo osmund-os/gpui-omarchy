@@ -97,6 +97,9 @@ pub fn prewarm_gpu() {
         gpui_renderer_wgpu::prewarm_fontconfig();
         #[cfg(feature = "wayland")]
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+            if self::wayland::skips_gpu() {
+                return;
+            }
             self::wayland::prewarm_compositor_gpu();
         }
         gpui_renderer_wgpu::WgpuContext::prewarm_vulkan_instance();

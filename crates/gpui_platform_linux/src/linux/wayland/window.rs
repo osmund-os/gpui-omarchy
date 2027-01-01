@@ -38,6 +38,7 @@ use crate::linux::wayland::{
     opaque_region,
     presentation::{FrameFeedback, FrameFeedbackData, WindowFrameCounter, frame_target},
     serial::SerialKind,
+    software::{SoftwareRenderer, WindowRenderer, requested, skips_gpu},
 };
 use crate::linux::{
     Globals, Output, PendingActivation, WaylandClientStatePtr, get_window, update_visibility,
@@ -155,7 +156,7 @@ pub struct WaylandWindowState {
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
     /// mustn't outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    renderer: Option<WindowRenderer>,
     renderer_setup: RendererSetup,
     /// The kind most applications open. Dialogs and floating children keep drawing before their
     /// first configure, since they often take their size from that draw.
@@ -829,6 +830,10 @@ impl WaylandWindowState {
                 compositor_gpu,
             } => (gpu_context, compositor_gpu),
         };
+        if skips_gpu() {
+            self.renderer = Some(self.software_renderer());
+            return Ok(());
+        }
         let raw_window = RawWindow {
             window: self.surface.id().as_ptr().cast::<c_void>(),
             display: self
@@ -851,6 +856,16 @@ impl WaylandWindowState {
             desired_maximum_frame_latency: 1,
         };
         let renderer = WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?;
+        // The only driver is one that runs shaders on the processor, which is slower than not using any.
+        if requested().is_none()
+            && renderer
+                .gpu_specs()
+                .is_some_and(|specs| specs.is_software_emulated)
+        {
+            drop(renderer);
+            self.renderer = Some(self.software_renderer());
+            return Ok(());
+        }
 
         if let WaylandSurfaceState::Xdg(xdg_state) = &self.surface_state {
             // Set max window size based on the GPU's maximum texture dimension.
@@ -860,12 +875,21 @@ impl WaylandWindowState {
                 .toplevel
                 .set_max_size(max_texture_size, max_texture_size);
         }
-        self.renderer = Some(renderer);
+        self.renderer = Some(WindowRenderer::Gpu(Box::new(renderer)));
         Ok(())
     }
 
+    fn software_renderer(&self) -> WindowRenderer {
+        WindowRenderer::Software(Box::new(SoftwareRenderer::new(
+            self.surface.clone(),
+            self.globals.clone(),
+            self.bounds.to_device_pixels(self.scale).size,
+            self.is_transparent(),
+        )))
+    }
+
     /// As [`Self::finish_renderer`], for callers with no error to return: `finish_opening` reports it.
-    fn renderer_for_query(&mut self) -> Option<&WgpuRenderer> {
+    fn renderer_for_query(&mut self) -> Option<&WindowRenderer> {
         if let Err(error) = self.finish_renderer() {
             self.renderer_setup = RendererSetup::Failed(error);
         }
@@ -3954,7 +3978,9 @@ impl PlatformWindow for WaylandWindow {
             return FrameSubmission::Failed;
         };
 
-        if renderer.device_lost() {
+        if let WindowRenderer::Gpu(renderer) = renderer
+            && renderer.device_lost()
+        {
             let raw_window = RawWindow {
                 window: state.surface.id().as_ptr().cast::<std::ffi::c_void>(),
                 display: state
@@ -4058,7 +4084,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         match &self.borrow().renderer {
-            Some(renderer) => renderer.sprite_atlas().clone(),
+            Some(renderer) => renderer.sprite_atlas(),
             // GPUI asks again after `finish_opening`, and paints nothing before it.
             None => Rc::new(HeadlessAtlas::default()),
         }
